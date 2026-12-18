@@ -1,0 +1,41 @@
+--- a/lib/storage/delete_window.go
++++ b/lib/storage/delete_window.go
+@@ -12,6 +12,7 @@
+ 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/querytracer"
+ 	"os"
+ 	"path/filepath"
++	"sync"
+ 	"time"
+ )
+ 
+@@ -137,7 +138,11 @@
+ 			p.pt.idb.tb.PublishIndexChanges()
+ 		}
+ 		s.tb.PutPartitions(pending)
+-		tsids, err := s.SearchTSIDs(ctx, qt, tfss, tr, maxMetrics)
++		deadline := ^uint64(0)
++		if d, ok := ctx.Deadline(); ok {
++			deadline = uint64(d.Unix())
++		}
++		tsids, err := s.SearchTSIDs(qt, tfss, tr, maxMetrics, deadline)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -411,3 +416,17 @@
+ 	}
+ 	return false, ps.Error()
+ }
++
++// LTS passes a query pointer through its single-node API without a context.
++// Keep request state out of the wire type and remove it when the call returns.
++var localDeletes sync.Map
++
++func BindLocalDelete(sq *SearchQuery, ctx context.Context) func() {
++	localDeletes.Store(sq, ctx)
++	return func() { localDeletes.Delete(sq) }
++}
++func LocalDeleteContext(sq *SearchQuery) context.Context {
++	v, _ := localDeletes.Load(sq)
++	ctx, _ := v.(context.Context)
++	return ctx
++}

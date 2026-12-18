@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "name": "short-lived",
+      "match": "{__name__=~\"conntrack.*|device_nf_conntrack(_.*)?|monitor_ruby_gc_.*\"}",
+      "enabled": false,
+      "retention": "7d"
+    },
+    {
+      "name": "power",
+      "match": "{__name__=~\"powerplug_power_watt|powerphase_power_watt\"}",
+      "primary": "avg"
+    },
+    {
+      "name": "cpu",
+      "match": "device_cpu_usage",
+      "primary": "avg"
+    },
+    {
+      "name": "signed-energy",
+      "match": "{__name__=~\"power_total_kwh|power_return_total_kwh\"}",
+      "primary": "last"
+    }
+  ]
+}

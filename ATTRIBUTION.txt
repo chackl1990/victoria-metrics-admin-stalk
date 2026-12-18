@@ -1,0 +1,10 @@
+vm-local r6, 2026-12-18. Unofficial single-node modification.
+VictoriaMetrics, Inc., Apache-2.0. See LICENSE.
+Original patch base https://github.com/VictoriaMetrics/VictoriaMetrics/tree/v1.158.0
+Downsampling adapted from https://github.com/VictoriaMetrics/VictoriaMetrics/tree/pmm-6401-v1.156.0
+Retention adapted from https://github.com/sufficit/sufficit-metrics-victoria
+Commits 084c4b1865e05868f3617f187b300914431ff58b and 8a1e9799ae0fad35e2be2089620102ace12a2646.
+Both source trees supply the same Apache-2.0 license.
+Changes include Go port, age tiers within blocks and queries, shortest retention,
+OR selector support, per-day index lookup, partial block expiry, sweep scheduling,
+validation, transactional range deletion with recovery, RAM visibility scheduling, runtime monitoring policies, automatic release adaptation and packaging. No Enterprise binary or license key included.

@@ -1,0 +1,82 @@
+# AdminStalk monitoring API contract
+
+Implement one read-only route on the monitoring server. VictoriaMetrics calls it on startup and every 15 minutes by default. This is a pull interface. The monitoring service does not need write access to VictoriaMetrics, its data directory or the Docker socket.
+
+## Response
+
+Accept an unauthenticated HTTP GET on a stable internal URL, for example `/api/v1/downsampling`. Return HTTP 200, Content-Type application/json, and a complete UTF-8 JSON document like [rules.example.json](rules.example.json). Preserve array order. The endpoint must be reachable from the VM container. Inside that container, localhost refers to VictoriaMetrics itself.
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {"name":"connection-tracking","match":"{__name__=~\"conntrack.*|device_nf_conntrack(_.*)?|monitor_ruby_gc_.*\"}","enabled":false,"retention":"7d"},
+    {"name":"office-cpu","match":"device_cpu_usage{job=\"office\"}","primary":"avg"},
+    {"name":"signed-energy","match":"power_total_kwh","primary":"last"}
+  ]
+}
+```
+
+| Field | Contract |
+| --- | --- |
+| version | Required integer 1. This is independent of the YAML schema version. |
+| rules | Required array of 0–4096 rules. Return the entire set on every request. |
+| name | Unique, nonempty string. |
+| match | One Prometheus metric or label selector, up to 8192 bytes. Regexes match full label values. |
+| enabled | Optional boolean, defaults to true. False preserves original samples while retention still applies. |
+| primary | Required for enabled rules. Use avg for an arithmetic mean or last for the final signed value. |
+| retention | Optional positive duration such as 7d, 90d or 2y. Supported units are ms, s, m, h, d, w and y. Cannot extend the local global retention limit. |
+
+Use lowercase keys and omit unused optional fields. Do not send nulls, additional fields, duplicate keys, comments or trailing JSON. The HTTP client accepts at most 4 MiB, waits at most 10 seconds, and does not follow redirects. Return a non-200 status such as 503 on internal errors. **An empty rules array is an intentional reset** to YAML and replaces the last good API document. Do not return an empty array to signal a failed database lookup.
+
+## Precedence and retention
+
+1. The first matching API rule wins, including over a local YAML match. Put specific rules first. A second API match increments the conflict counter and does not change the result.
+2. An API match covers the entire rule. With no retention field, only global retention applies. An API wildcard can therefore override seven-day YAML expiry. Put the explicit raw seven-day rule from the example first if that exception must always hold.
+3. For series without an API match, use local YAML short retention and ordered local rules. Unmatched series use last. Keep the two age thresholds, worker limits and global retention in local configuration.
+
+Retention changes can permanently delete history. Use HTTP only on a trusted isolated network. Anyone able to change the response could set destructive retention rules. Use HTTPS if the network is not trusted. Do not include credentials in the URL or commit the actual endpoint to Git.
+
+## VictoriaMetrics side
+
+Set these values in the local, ignored `.env` file. Leave VM_RULES_URL empty for YAML-only operation.
+
+```dotenv
+VM_RULES_URL=http://monitoring:8080/api/v1/downsampling
+VM_RULES_INTERVAL=15m
+```
+
+The interval can range from 1m to 24h. Recreate the service to pick up environment changes. Editing the mounted YAML or changing the API response needs no rebuild. Wait for the next poll or request a reload.
+
+```sh
+curl -fsS -X POST http://127.0.0.1:8428/api/v1/admin/downsampling/reload
+curl -fsS http://127.0.0.1:8428/metrics | grep '^vm_local_'
+```
+
+The reload endpoint reuses the rollup cache reset authorization and CSRF checks. Restrict its network access. The response includes source (api, cache or yaml), changed, api_rules and degraded. A successful response with degraded=true means fallback is in use. Invalid local YAML keeps the active policy on reload and prevents startup when no valid local base exists. A changed policy is published atomically under the query gate with a rollup cache reset. An active maintenance job keeps its original policy. Reload cannot restore discarded samples or guarantee recomputation of completed groups.
+
+A valid response is stored in `/data/adminstalk/downsampling-cache.json` using an atomic file replacement and checksum. The last accepted document has no time limit. After a network or validation failure the service uses its previous document, or YAML alone if none is available. The file is associated with a hash of the URL. Changing or clearing the URL prevents reuse of an unrelated cache. Protect this directory and its backups.
+
+## Metrics
+
+| Name | Interpretation |
+| --- | --- |
+| vm_local_downsampling_api_up | 1 after the last successful API fetch and validation, 0 when offline or disabled |
+| vm_local_downsampling_api_last_success_timestamp | Unix seconds of last successful refresh, restored from cache on restart |
+| vm_local_downsampling_cache_active | 1 when serving cached remote rules during an outage |
+| vm_local_downsampling_api_errors_total | Failed downloads or API validation attempts |
+| vm_local_downsampling_rules_active | Loaded API and local selectors including raw exceptions, not distinct series |
+| vm_local_downsampling_rules_conflicts_total | Evaluations with multiple API matches, not a count of distinct conflicts |
+| vm_local_downsampling_config_reload_total | Accepted refreshes including unchanged and fallback refreshes |
+| vm_local_downsampling_config_errors_total | Failed configuration reloads |
+| vm_local_maintenance_active | 1 during a background job, otherwise 0 |
+| vm_local_maintenance_jobs_total | Completed jobs since process start |
+| vm_local_maintenance_errors_total | Background failures since process start |
+| vm_local_maintenance_input_bytes_total | Input bytes processed by maintenance |
+| vm_local_maintenance_output_bytes_total | Output bytes written by maintenance |
+| vm_local_maintenance_pending_jobs | Eligible disk jobs at the last worker scan |
+| vm_local_maintenance_pending_bytes | Estimated compressed input bytes for those jobs |
+| vm_local_maintenance_pending_partitions | Months with eligible work |
+| vm_local_maintenance_progress_percent | Integer 100 × completed jobs since startup / (completed + pending). Empty queue shows 100. |
+
+The worker refreshes estimates between jobs. Active jobs count until the next scan. Progress can decrease with new work and is neither a byte percentage nor an ETA. Application metrics are separate from the host-side update report in `.vm-update/status.json`.

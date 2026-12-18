@@ -1,0 +1,81 @@
+services:
+  config-init:
+    image: busybox:1.37.0
+    network_mode: none
+    restart: "no"
+    volumes:
+      - type: bind
+        source: ./config
+        target: /config
+        bind:
+          create_host_path: false
+    command: ["sh", "/config/init.sh"]
+
+  victoriametrics:
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+    container_name: ${VM_CONTAINER:-victoria-metrics}
+    image: vm-local:${IMAGE_TAG:-r6-stable}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      no_cache: true
+      pull: true
+      args:
+        VM_VERSION: "${VM_VERSION:-latest}"
+        VM_SHA256: "${VM_SHA256:-}"
+        GO_IMAGE: "${GO_IMAGE:-golang:1.27-bookworm}"
+    pull_policy: never
+    restart: always
+    stop_grace_period: 5m
+    user: "0:0"
+    environment:
+      VM_RULES_URL: "${VM_RULES_URL:-}"
+      VM_RULES_INTERVAL: "${VM_RULES_INTERVAL:-15m}"
+    deploy:
+      resources:
+        limits:
+          memory: 16G
+        reservations:
+          memory: 12G
+    ports:
+      - "${VM_BIND:-0.0.0.0}:${VM_PORT:-8428}:8428"
+      - "${VM_BIND:-0.0.0.0}:${VM_INFLUX_PORT:-8089}:8089"
+      - "${VM_BIND:-0.0.0.0}:${VM_INFLUX_PORT:-8089}:8089/udp"
+      - "${VM_BIND:-0.0.0.0}:${VM_GRAPHITE_PORT:-2003}:2003"
+      - "${VM_BIND:-0.0.0.0}:${VM_GRAPHITE_PORT:-2003}:2003/udp"
+      - "${VM_BIND:-0.0.0.0}:${VM_OPENTSDB_PORT:-4242}:4242"
+    volumes:
+      - type: bind
+        source: ${VM_DATA:-./victoria-metrics-data}
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./config
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+    command:
+      - '--httpListenAddr=:8428'
+      - '--influxListenAddr=:8089'
+      - '--retentionPeriod=5y'
+      - '--influxSkipSingleField'
+      - '--search.maxSamplesPerSeries=100000000'
+      - '--search.maxPointsPerTimeseries=100000'
+      - '--search.maxPointsSubqueryPerTimeseries=200000'
+      - '--search.disableAutoCacheReset'
+      - '--search.resetRollupResultCacheOnStartup=true'
+      - '--search.latencyOffset=0s'
+      - '--dedup.minScrapeInterval=0s'
+      - '--inmemoryDataFlushInterval=5m'
+      - '--local.visibilityInterval=500ms'
+      - '--local.downsamplingConfig=/config/downsampling.yml'
+    healthcheck:
+      test: ["CMD", "/vm-healthcheck-r5"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5m

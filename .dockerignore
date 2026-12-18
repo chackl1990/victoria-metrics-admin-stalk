@@ -1,0 +1,13 @@
+*
+!extensions/
+!extensions/**
+!build/
+!build/compile.sh
+!build/healthcheck.go
+!build/adapt.go
+!build/integrate.sh
+!build/known-releases.sha256
+!config/
+!config/downsampling.example.yml
+!LICENSE
+!ATTRIBUTION.txt

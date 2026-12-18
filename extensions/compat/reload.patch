@@ -1,0 +1,15 @@
+--- a/app/vmselect/main.go
++++ b/app/vmselect/main.go
+@@ -179,7 +179,11 @@
+ 			http.Error(w, "POST required", 405)
+ 			return true
+ 		}
+-		if !httpserver.CheckAuthFlag(w, r, resetCacheAuthKey) || !httpserver.CheckCSRF(w, r) {
++		if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
++			http.Error(w, "cross-origin requests disabled", 403)
++			return true
++		}
++		if !httpserver.CheckAuthFlag(w, r, resetCacheAuthKey) {
+ 			return true
+ 		}
+ 		result, err := storage.ReloadLocal(r.Context(), publishRules)

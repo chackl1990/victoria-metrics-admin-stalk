@@ -1,0 +1,1029 @@
+diff --git a/app/vmselect/main.go b/app/vmselect/main.go
+index 46ea242..3705539 100644
+--- a/app/vmselect/main.go
++++ b/app/vmselect/main.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local r4.
+ package vmselect
+ 
+ import (
+@@ -26,6 +27,7 @@ import (
+ 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/logger"
+ 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promscrape"
+ 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/querytracer"
++	"github.com/VictoriaMetrics/VictoriaMetrics/lib/storage"
+ 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/timerpool"
+ 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/vmalertproxy"
+ )
+@@ -59,11 +61,24 @@ func Init(vmselectMaxConcurrentRequests int, vmselectMaxQueueDuration time.Durat
+ 	initVMUIConfig()
+ 
+ 	vmalertproxy.Init(*vmalertProxyURL)
++	stopRules = storage.PollLocal(publishRules)
+ 	flagutil.RegisterSecretFlag("vmalert.proxyURL")
+ }
+ 
++var stopRules func()
++
++func publishRules(apply func()) {
++	prometheus.RangeQueryGate.Lock()
++	defer prometheus.RangeQueryGate.Unlock()
++	apply()
++	promql.ResetRollupResultCache()
++}
++
+ // Stop stops vmselect
+ func Stop() {
++	if stopRules != nil {
++		stopRules()
++	}
+ 	promql.StopRollupResultCache()
+ }
+ 
+@@ -151,6 +166,32 @@ func RequestHandler(w http.ResponseWriter, r *http.Request) bool {
+ 		}
+ 	}
+ 
++	if path == "/api/v1/admin/downsampling/reload" {
++		if r.Method != http.MethodPost {
++			http.Error(w, "POST required", 405)
++			return true
++		}
++		if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
++			http.Error(w, "cross-origin requests disabled", 403)
++			return true
++		}
++		if !httpserver.CheckAuthFlag(w, r, resetCacheAuthKey) {
++			return true
++		}
++		result, err := storage.ReloadLocal(r.Context(), publishRules)
++		if err != nil {
++			http.Error(w, "reload failed, check server log", 503)
++			return true
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(result)
++		return true
++	}
++	// Protect multi-search requests and cached results across publication.
++	if path != "/api/v1/admin/tsdb/delete_series" && path != "/tags/delSeries" {
++		prometheus.RangeQueryGate.RLock()
++		defer prometheus.RangeQueryGate.RUnlock()
++	}
+ 	if *logSlowQueryDuration > 0 {
+ 		actualStartTime := time.Now()
+ 		defer func() {
+diff --git a/app/vmselect/netstorage/netstorage.go b/app/vmselect/netstorage/netstorage.go
+index e0539c1..cf7e861 100644
+--- a/app/vmselect/netstorage/netstorage.go
++++ b/app/vmselect/netstorage/netstorage.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local v1.158.0-r1 (2026-12-18). See bundled attribution.
+ package netstorage
+ 
+ import (
+@@ -433,6 +434,7 @@ func (pts *packedTimeseries) Unpack(dst *Result, tbf *tmpBlocksFile, tr storage.
+ 	}
+ 	dedupInterval := storage.GetDedupInterval()
+ 	mergeSortBlocks(dst, sbh, dedupInterval)
++	dst.Timestamps, dst.Values = storage.LocalQuery(&dst.MetricName, dst.Timestamps, dst.Values)
+ 	putSortBlocksHeap(sbh)
+ 	return nil
+ }
+@@ -604,7 +606,7 @@ func mergeSortBlocks(dst *Result, sbh *sortBlocksHeap, dedupInterval int64) {
+ 			putSortBlock(top)
+ 		}
+ 	}
+-	timestamps, values := storage.DeduplicateSamples(dst.Timestamps, dst.Values, dedupInterval)
++	timestamps, values := storage.DownsampleQuery(dst.Timestamps, dst.Values, dedupInterval)
+ 	dedupSamples += len(dst.Timestamps) - len(timestamps)
+ 	dedupsDuringSelect.Add(dedupSamples)
+ 	dst.Timestamps = timestamps
+@@ -960,7 +962,11 @@ func ExportBlocks(qt *querytracer.Tracer, sq *storage.SearchQuery, deadline sear
+ 	for workerID := range gomaxprocs {
+ 		wg.Go(func() {
+ 			for xw := range workCh {
+-				if err := f(&xw.mn, &xw.b, tr, uint(workerID)); err != nil {
++				skip, err := storage.FilterLocalExport(&xw.mn, &xw.b)
++				if err == nil && !skip {
++					err = f(&xw.mn, &xw.b, tr, uint(workerID))
++				}
++				if err != nil {
+ 					errGlobalLock.Lock()
+ 					if errGlobal == nil {
+ 						errGlobal = err
+diff --git a/app/vmselect/prometheus/prometheus.go b/app/vmselect/prometheus/prometheus.go
+index 116fea3..3c9a34f 100644
+--- a/app/vmselect/prometheus/prometheus.go
++++ b/app/vmselect/prometheus/prometheus.go
+@@ -1,6 +1,8 @@
++// Modified for vm-local r3. See bundled attribution.
+ package prometheus
+ 
+ import (
++	"context"
+ 	"flag"
+ 	"fmt"
+ 	"math"
+@@ -503,11 +505,17 @@ var exportBlockPool = &sync.Pool{
+ 	},
+ }
+ 
++var RangeQueryGate sync.RWMutex
++
+ // DeleteHandler processes /api/v1/admin/tsdb/delete_series prometheus API request.
+ //
+ // See https://prometheus.io/docs/prometheus/latest/querying/api/#delete-series
+ func DeleteHandler(startTime time.Time, r *http.Request) error {
+ 	defer deleteDuration.UpdateDuration(startTime)
++	from, to, bounded, err := deleteWindow(r)
++	if err != nil {
++		return err
++	}
+ 
+ 	cp, err := getCommonParams(r, startTime, true)
+ 	if err != nil {
+@@ -515,10 +523,24 @@ func DeleteHandler(startTime time.Time, r *http.Request) error {
+ 	}
+ 	cp.deadline = searchutil.GetDeadlineForDelete(r, startTime)
+ 
+-	if !cp.IsDefaultTimeRange() {
++	if bounded {
++		cp.start, cp.end = from, to
++	} else if !cp.IsDefaultTimeRange() {
+ 		return fmt.Errorf("start=%d and end=%d args aren't supported. Remove these args from the query in order to delete all the matching metrics", cp.start, cp.end)
+ 	}
+ 	sq := storage.NewSearchQuery(cp.start, cp.end, cp.filterss, *maxDeleteSeries)
++	if bounded {
++		ctx, cancel := context.WithDeadline(r.Context(), time.Unix(int64(cp.deadline.Deadline()), 0))
++		defer cancel()
++		sq.DeleteSamplesOnly = true
++		ctx = storage.WithDeleteGuard(ctx, func() func() {
++			RangeQueryGate.Lock()
++			return func() { promql.ResetRollupResultCache(); RangeQueryGate.Unlock() }
++		})
++		defer storage.BindLocalDelete(sq, ctx)()
++		_, err := netstorage.DeleteSeries(nil, sq, cp.deadline)
++		return err
++	}
+ 	deletedCount, err := netstorage.DeleteSeries(nil, sq, cp.deadline)
+ 	if err != nil {
+ 		return fmt.Errorf("cannot delete time series: %w", err)
+diff --git a/app/vmstorage/main.go b/app/vmstorage/main.go
+index 52815aa..831638d 100644
+--- a/app/vmstorage/main.go
++++ b/app/vmstorage/main.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local v1.158.0-r1 (2026-12-18). See bundled attribution.
+ package vmstorage
+ 
+ import (
+@@ -25,8 +26,10 @@ import (
+ )
+ 
+ var (
+-	storageDataPath = flag.String("storageDataPath", "victoria-metrics-data", "Path to storage data")
+-	retentionPeriod = flagutil.NewRetentionDuration("retentionPeriod", "1M", "Data with timestamps outside the retentionPeriod is automatically deleted. The minimum retentionPeriod is 24h or 1d. "+
++	storageDataPath     = flag.String("storageDataPath", "victoria-metrics-data", "Path to storage data")
++	retentionFilter     = flagutil.NewArrayString("retentionFilter", "Repeatable {selector}:duration. Shortest matching retention wins. Applied during merges.")
++	downsamplingPeriods = flagutil.NewArrayString("downsampling.period", "Age:interval list, e.g. 30d:5m,365d:1h. Irreversible.")
++	retentionPeriod     = flagutil.NewRetentionDuration("retentionPeriod", "1M", "Data with timestamps outside the retentionPeriod is automatically deleted. The minimum retentionPeriod is 24h or 1d. "+
+ 		"See https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#retention. See also -retentionFilter")
+ 	futureRetention = flagutil.NewRetentionDuration("futureRetention", "2d", "Data with timestamps bigger than now+futureRetention is automatically deleted. "+
+ 		"The minimum futureRetention is 2 days. See https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#retention")
+@@ -52,6 +55,8 @@ var (
+ 		"If set to 2h, then the indexdb rotation is performed at 4am EET time (the timezone with +2h offset)")
+ 	minScrapeInterval = flag.Duration("dedup.minScrapeInterval", 0, "Leave only the last sample in every time series per each discrete interval "+
+ 		"equal to -dedup.minScrapeInterval > 0. See also -streamAggr.dedupInterval and https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/#deduplication")
++	localConfigPath           = flag.String("local.downsamplingConfig", "", "Path to local YAML config")
++	visibilityInterval        = flag.Duration("local.visibilityInterval", 0, "Publish new batches and pending index entries in memory every interval. Zero uses upstream settings. Minimum 100ms.")
+ 	inmemoryDataFlushInterval = flag.Duration("inmemoryDataFlushInterval", 5*time.Second, "The interval for guaranteed saving of in-memory data to disk. "+
+ 		"The saved data survives unclean shutdowns such as OOM crash, hardware reset, SIGKILL, etc. "+
+ 		"Bigger intervals may help increase the lifetime of flash storage with limited write cycles (e.g. Raspberry PI). "+
+@@ -117,7 +122,19 @@ func DataPath() string {
+ 
+ // Init initializes vmstorage.
+ func Init(vmselectMaxConcurrentRequests int, vmselectMaxQueueDuration time.Duration, resetCacheIfNeeded func(mrs []storage.MetricRow)) {
+-	storage.SetDedupInterval(*minScrapeInterval)
++	if *localConfigPath != "" {
++		if len(*downsamplingPeriods) != 0 || *minScrapeInterval != 0 || len(*retentionFilter) != 0 {
++			logger.Fatalf("local config cannot be mixed with other retention filters, deduplication or downsampling flags")
++		}
++		specs, err := storage.LoadLocalConfig(*localConfigPath)
++		if err != nil {
++			logger.Fatalf("invalid local config: %s", err)
++		}
++		*retentionFilter = append(*retentionFilter, specs...)
++	}
++	if err := storage.SetDownsamplingPeriods(*downsamplingPeriods, *minScrapeInterval); err != nil {
++		logger.Fatalf("invalid -downsampling.period: %s", err)
++	}
+ 	storage.SetDataFlushInterval(*inmemoryDataFlushInterval)
+ 	storage.LegacySetRetentionTimezoneOffset(*retentionTimezoneOffset)
+ 	storage.SetFreeDiskSpaceLimit(minFreeDiskSpaceBytes.N)
+@@ -148,7 +165,12 @@ func Init(vmselectMaxConcurrentRequests int, vmselectMaxQueueDuration time.Durat
+ 	fs.RegisterPathFsMetrics(*storageDataPath)
+ 	logger.Infof("opening storage at %q with -retentionPeriod=%s", *storageDataPath, retentionPeriod)
+ 	startTime := time.Now()
++	if *visibilityInterval != 0 && *visibilityInterval < 100*time.Millisecond {
++		logger.Fatalf("local.visibilityInterval must be zero or at least 100ms")
++	}
+ 	opts := storage.OpenOptions{
++		VisibilityInterval:          *visibilityInterval,
++		RetentionFilters:            []string(*retentionFilter),
+ 		Retention:                   retentionPeriod.Duration(),
+ 		FutureRetention:             futureRetention.Duration(),
+ 		MaxBackfillAge:              maxBackfillAge.Duration(),
+diff --git a/app/vmstorage/vmstorage.go b/app/vmstorage/vmstorage.go
+index c93efba..de66807 100644
+--- a/app/vmstorage/vmstorage.go
++++ b/app/vmstorage/vmstorage.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local r3. See bundled attribution.
+ package vmstorage
+ 
+ import (
+@@ -447,6 +448,13 @@ func (vms *VMStorage) DeleteSeries(qt *querytracer.Tracer, sq *storage.SearchQue
+ 	if len(tfss) == 0 {
+ 		return 0, fmt.Errorf("missing tag filters")
+ 	}
++	if sq.DeleteSamplesOnly {
++		ctx := storage.LocalDeleteContext(sq)
++		if ctx == nil {
++			return 0, fmt.Errorf("missing range deletion context")
++		}
++		return vms.s.DeleteSamplesInRange(ctx, qt, tfss, tr, maxMetrics, storage.DeleteGuard(ctx))
++	}
+ 	return vms.s.DeleteSeries(qt, tfss, maxMetrics)
+ }
+ 
+diff --git a/lib/mergeset/table.go b/lib/mergeset/table.go
+index 2b846f5..1b4f159 100644
+--- a/lib/mergeset/table.go
++++ b/lib/mergeset/table.go
+@@ -1791,3 +1791,15 @@ func isSpecialDir(name string) bool {
+ 	// Keep them here for backwards compatibility.
+ 	return name == "tmp" || name == "txn" || name == "snapshots" || name == "cache"
+ }
++
++// FlushDeleteIndex persists pending index entries before vm-local r4 publishes
++// replacement data parts for a transactional sample deletion.
++func (tb *Table) FlushDeleteIndex() { tb.flushInmemoryItemsToFiles() }
++
++// PublishIndexChanges handles index updates already processed by a background
++// flusher before DebugFlush, without invalidating the cache for every sample.
++func (tb *Table) PublishIndexChanges() {
++	if tb.flushCallback != nil && tb.needFlushCallbackCall.CompareAndSwap(true, false) {
++		tb.flushCallback()
++	}
++}
+diff --git a/lib/storage/block.go b/lib/storage/block.go
+index 53c8653..d714957 100644
+--- a/lib/storage/block.go
++++ b/lib/storage/block.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local v1.158.0-r1 (2026-12-18). See bundled attribution.
+ package storage
+ 
+ import (
+@@ -163,13 +164,8 @@ func (b *Block) deduplicateSamplesDuringMerge() {
+ 		// Nothing to dedup.
+ 		return
+ 	}
+-	dedupInterval := GetDedupInterval()
+-	if dedupInterval <= 0 {
+-		// Deduplication is disabled.
+-		return
+-	}
+ 	srcValues := b.values[b.nextIdx:]
+-	timestamps, values := deduplicateSamplesDuringMerge(srcTimestamps, srcValues, dedupInterval)
++	timestamps, values := applyTiers(srcTimestamps, srcValues, GetDedupInterval(), deduplicateSamplesDuringMerge)
+ 	dedups := len(srcTimestamps) - len(timestamps)
+ 	dedupsDuringMerge.Add(uint64(dedups))
+ 	b.timestamps = b.timestamps[:b.nextIdx+len(timestamps)]
+diff --git a/lib/storage/block_stream_merger.go b/lib/storage/block_stream_merger.go
+index 036ed3d..e0f421a 100644
+--- a/lib/storage/block_stream_merger.go
++++ b/lib/storage/block_stream_merger.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local v1.158.0-r1 (2026-12-18). See bundled attribution.
+ package storage
+ 
+ import (
+@@ -13,8 +14,14 @@ type blockStreamMerger struct {
+ 
+ 	bsrHeap blockStreamReaderHeap
+ 
+-	// Blocks with smaller timestamps are removed because of retention.
+-	retentionDeadline int64
++	// retentionDeadlineFunc returns the retention deadline for the given metricID.
++	// Blocks whose MaxTimestamp is below the returned deadline are removed during merge.
++	retentionDeadlineFunc func(metricID, date uint64) int64
++
++	// Cache for retentionDeadlineFunc to avoid redundant lookups for consecutive
++	// blocks belonging to the same metricID (blocks are sorted by TSID).
++	lastMetricID uint64
++	lastDeadline int64
+ 
+ 	// Whether the call to NextBlock must be no-op.
+ 	nextBlockNoop bool
+@@ -31,15 +38,17 @@ func (bsm *blockStreamMerger) reset() {
+ 	}
+ 	bsm.bsrHeap = bsm.bsrHeap[:0]
+ 
+-	bsm.retentionDeadline = 0
++	bsm.retentionDeadlineFunc = nil
++	bsm.lastMetricID = 0
++	bsm.lastDeadline = 0
+ 	bsm.nextBlockNoop = false
+ 	bsm.err = nil
+ }
+ 
+ // Init initializes bsm with the given bsrs.
+-func (bsm *blockStreamMerger) Init(bsrs []*blockStreamReader, retentionDeadline int64) {
++func (bsm *blockStreamMerger) Init(bsrs []*blockStreamReader, retentionDeadlineFunc func(metricID, date uint64) int64) {
+ 	bsm.reset()
+-	bsm.retentionDeadline = retentionDeadline
++	bsm.retentionDeadlineFunc = retentionDeadlineFunc
+ 	for _, bsr := range bsrs {
+ 		if bsr.NextBlock() {
+ 			bsm.bsrHeap = append(bsm.bsrHeap, bsr)
+@@ -61,8 +70,15 @@ func (bsm *blockStreamMerger) Init(bsrs []*blockStreamReader, retentionDeadline
+ 	bsm.nextBlockNoop = true
+ }
+ 
+-func (bsm *blockStreamMerger) getRetentionDeadline(_ *blockHeader) int64 {
+-	return bsm.retentionDeadline
++func (bsm *blockStreamMerger) getRetentionDeadline(bh *blockHeader) int64 {
++	metricID := bh.TSID.MetricID
++	if metricID != 0 && metricID == bsm.lastMetricID {
++		return bsm.lastDeadline
++	}
++	deadline := bsm.retentionDeadlineFunc(metricID, uint64(bh.MinTimestamp/msecPerDay))
++	bsm.lastMetricID = metricID
++	bsm.lastDeadline = deadline
++	return deadline
+ }
+ 
+ // NextBlock stores the next block in bsm.Block.
+diff --git a/lib/storage/block_stream_writer.go b/lib/storage/block_stream_writer.go
+index b38674c..18c87e6 100644
+--- a/lib/storage/block_stream_writer.go
++++ b/lib/storage/block_stream_writer.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local r3. See bundled attribution.
+ package storage
+ 
+ import (
+@@ -14,7 +15,11 @@ import (
+ 
+ // blockStreamWriter represents block stream writer.
+ type blockStreamWriter struct {
+-	compressLevel int
++	local          *localJob
++	globalDeadline int64
++	currentMS      int64
++	deletion       *rangeDeletion
++	compressLevel  int
+ 
+ 	timestampsWriter filestream.WriteCloser
+ 	valuesWriter     filestream.WriteCloser
+@@ -43,6 +48,9 @@ type blockStreamWriter struct {
+ 
+ // Init initializes bsw with the given writers.
+ func (bsw *blockStreamWriter) reset() {
++	bsw.local = nil
++	bsw.globalDeadline = 0
++	bsw.deletion = nil
+ 	bsw.compressLevel = 0
+ 
+ 	bsw.timestampsWriter = nil
+@@ -136,8 +144,18 @@ func (bsw *blockStreamWriter) MustClose() {
+ 
+ // WriteExternalBlock writes b to bsw and updates ph and rowsMerged.
+ func (bsw *blockStreamWriter) WriteExternalBlock(b *Block, ph *partHeader, rowsMerged *uint64) {
++	if j := bsw.local; j != nil && j.stage > 0 {
++		*rowsMerged += uint64(b.rowsCount())
++		j.add(bsw, b, ph)
++		return
++	}
++	bsw.writeLocalBlock(b, ph, rowsMerged)
++}
++func (bsw *blockStreamWriter) writeLocalBlock(b *Block, ph *partHeader, rowsMerged *uint64) {
+ 	*rowsMerged += uint64(b.rowsCount())
+-	b.deduplicateSamplesDuringMerge()
++	if bsw.deletion == nil {
++		b.deduplicateSamplesDuringMerge()
++	}
+ 	headerData, timestampsData, valuesData := b.MarshalData(bsw.timestampsBlockOffset, bsw.valuesBlockOffset)
+ 
+ 	usePrevTimestamps := len(bsw.prevTimestampsData) > 0 && bytes.Equal(timestampsData, bsw.prevTimestampsData)
+diff --git a/lib/storage/dedup.go b/lib/storage/dedup.go
+index cc43ba1..fc76421 100644
+--- a/lib/storage/dedup.go
++++ b/lib/storage/dedup.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local v1.158.0-r1 (2026-12-18). See bundled attribution.
+ package storage
+ 
+ import (
+@@ -23,7 +24,7 @@ func GetDedupInterval() int64 {
+ var globalDedupInterval int64
+ 
+ func isDedupEnabled() bool {
+-	return globalDedupInterval > 0
++	return globalDedupInterval > 0 || len(downsamplingPeriods) > 0
+ }
+ 
+ // DeduplicateSamples removes samples from src* if they are closer to each other than dedupInterval in milliseconds.
+diff --git a/lib/storage/merge.go b/lib/storage/merge.go
+index e452298..87e5d5a 100644
+--- a/lib/storage/merge.go
++++ b/lib/storage/merge.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local v1.158.0-r1 (2026-12-18). See bundled attribution.
+ package storage
+ 
+ import (
+@@ -17,10 +18,14 @@ import (
+ //
+ // rowsMerged is atomically updated with the number of merged rows during the merge.
+ func mergeBlockStreams(ph *partHeader, bsw *blockStreamWriter, bsrs []*blockStreamReader, stopCh <-chan struct{}, dmis *uint64set.Set, retentionDeadline int64, rowsMerged, rowsDeleted *atomic.Uint64) error {
++	return mergeBlockStreamsWithRetention(ph, bsw, bsrs, stopCh, dmis, func(_, _ uint64) int64 { return retentionDeadline }, rowsMerged, rowsDeleted)
++}
++
++func mergeBlockStreamsWithRetention(ph *partHeader, bsw *blockStreamWriter, bsrs []*blockStreamReader, stopCh <-chan struct{}, dmis *uint64set.Set, retentionDeadlineFunc func(metricID, date uint64) int64, rowsMerged, rowsDeleted *atomic.Uint64) error {
+ 	ph.Reset()
+ 
+ 	bsm := bsmPool.Get().(*blockStreamMerger)
+-	bsm.Init(bsrs, retentionDeadline)
++	bsm.Init(bsrs, retentionDeadlineFunc)
+ 	err := mergeBlockStreamsInternal(ph, bsw, bsm, stopCh, dmis, rowsMerged, rowsDeleted)
+ 	bsm.reset()
+ 	bsmPool.Put(bsm)
+@@ -77,6 +82,23 @@ func mergeBlockStreamsInternal(ph *partHeader, bsw *blockStreamWriter, bsm *bloc
+ 		}
+ 
+ 		b := bsm.Block
++		if j := bsw.local; j != nil {
++			if err := j.pace(b, bsw, stopCh); err != nil {
++				return err
++			}
++		}
++		// Range deletes rewrite one part at a time without combining blocks,
++		// reapplying age policies, or touching the series deletion index.
++		if d := bsw.deletion; d != nil {
++			empty, err := d.filter(b, &localRowsDeleted)
++			if err != nil {
++				return err
++			}
++			if !empty {
++				bsw.WriteExternalBlock(b, ph, &localRowsMerged)
++			}
++			continue
++		}
+ 		if dmis.Has(b.bh.TSID.MetricID) {
+ 			// Skip blocks for deleted metrics.
+ 			localRowsDeleted += uint64(b.bh.RowsCount)
+@@ -88,6 +110,28 @@ func mergeBlockStreamsInternal(ph *partHeader, bsw *blockStreamWriter, bsm *bloc
+ 			localRowsDeleted += uint64(b.bh.RowsCount)
+ 			continue
+ 		}
++
++		if b.bh.MinTimestamp < retentionDeadline {
++			if err := b.UnmarshalData(); err != nil {
++				return err
++			}
++			skipSamplesOutsideRetention(b, retentionDeadline, &localRowsDeleted)
++			if b.nextIdx >= len(b.timestamps) {
++				continue
++			}
++			b.fixupTimestamps()
++		}
++		if admin != nil && retentionDeadline > bsw.globalDeadline {
++			expiry := b.bh.MinTimestamp + bsw.currentMS - retentionDeadline
++			// Coalesce physical cleanup of mixed files. Query visibility always
++			// uses the exact retention cutoff.
++			if bsw.local != nil {
++				expiry = max(expiry, bsw.currentMS+msecPerDay)
++			}
++			if ph.LocalNextExpiry == 0 || expiry < ph.LocalNextExpiry {
++				ph.LocalNextExpiry = expiry
++			}
++		}
+ 		if pendingBlockIsEmpty {
+ 			// Load the next block if pendingBlock is empty.
+ 			pendingBlock.CopyFrom(b)
+@@ -153,6 +197,18 @@ func mergeBlockStreamsInternal(ph *partHeader, bsw *blockStreamWriter, bsm *bloc
+ 	if !pendingBlockIsEmpty {
+ 		bsw.WriteExternalBlock(pendingBlock, ph, &localRowsMerged)
+ 	}
++	if j := bsw.local; j != nil {
++		if j.err != nil {
++			return j.err
++		}
++		j.flush(bsw, ph, true)
++		ph.LocalStage = max(j.stage, j.preserve)
++		localRead.AddInt64(int64(j.read))
++		localWrite.AddInt64(int64(bsw.timestampsBlockOffset + bsw.valuesBlockOffset + bsw.indexBlockOffset - j.written))
++	}
++	if admin != nil && bsw.deletion == nil {
++		ph.LocalChecked = true
++	}
+ 	return nil
+ }
+ 
+diff --git a/lib/storage/part_header.go b/lib/storage/part_header.go
+index 42c037e..3ffdfe2 100644
+--- a/lib/storage/part_header.go
++++ b/lib/storage/part_header.go
+@@ -17,6 +17,11 @@ import (
+ 
+ // partHeader represents part header.
+ type partHeader struct {
++	LocalPolicy     string `json:",omitempty"`
++	LocalStage      int    `json:",omitempty"`
++	LocalChecked    bool   `json:",omitempty"`
++	LocalNextExpiry int64  `json:",omitempty"`
++
+ 	// RowsCount is the total number of rows in the part.
+ 	RowsCount uint64
+ 
+@@ -40,6 +45,10 @@ func (ph *partHeader) String() string {
+ 
+ // Reset resets the ph.
+ func (ph *partHeader) Reset() {
++	ph.LocalPolicy = ""
++	ph.LocalStage = 0
++	ph.LocalChecked = false
++	ph.LocalNextExpiry = 0
+ 	ph.RowsCount = 0
+ 	ph.BlocksCount = 0
+ 	ph.MinTimestamp = (1 << 63) - 1
+diff --git a/lib/storage/partition.go b/lib/storage/partition.go
+index de15112..b71cdc4 100644
+--- a/lib/storage/partition.go
++++ b/lib/storage/partition.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local v1.158.0-r1 (2026-12-18). See bundled attribution.
+ package storage
+ 
+ import (
+@@ -59,6 +60,7 @@ func SetDataFlushInterval(d time.Duration) {
+ 
+ // partition represents a partition.
+ type partition struct {
++	visibilityDirty      atomic.Bool
+ 	activeInmemoryMerges atomic.Int64
+ 	activeSmallMerges    atomic.Int64
+ 	activeBigMerges      atomic.Int64
+@@ -76,6 +78,7 @@ type partition struct {
+ 	bigRowsDeleted      atomic.Uint64
+ 
+ 	isDedupScheduled atomic.Bool
++	lastPolicySweep  int64 // owned by historicalMergeWatcher
+ 
+ 	mergeIdx atomic.Uint64
+ 
+@@ -470,6 +473,9 @@ func (pt *partition) AddRows(rows []rawRow) {
+ 	}
+ 
+ 	pt.rawRows.addRows(pt.flushRowssToInmemoryParts, rows)
++	if pt.s.visibilityInterval > 0 {
++		pt.visibilityDirty.Store(true)
++	}
+ }
+ 
+ var isDebug = false
+@@ -1005,6 +1011,9 @@ func (pt *partition) inmemoryPartsFlusher() {
+ func (pt *partition) pendingRowsFlusher() {
+ 	// Do not add jitter to d in order to guarantee the flush interval
+ 	d := pendingRowsFlushInterval
++	if pt.s.visibilityInterval > 0 {
++		d = pt.s.visibilityInterval
++	}
+ 	ticker := time.NewTicker(d)
+ 	defer ticker.Stop()
+ 	for {
+@@ -1012,7 +1021,14 @@ func (pt *partition) pendingRowsFlusher() {
+ 		case <-pt.stopCh:
+ 			return
+ 		case <-ticker.C:
+-			pt.flushPendingRows(false)
++			if pt.s.visibilityInterval > 0 {
++				if pt.visibilityDirty.Swap(false) {
++					pt.DebugFlush()
++					pt.idb.tb.PublishIndexChanges()
++				}
++			} else {
++				pt.flushPendingRows(false)
++			}
+ 		}
+ 	}
+ }
+@@ -1080,10 +1096,17 @@ func (pt *partition) mergePartsToFiles(pws []*partWrapper, stopCh <-chan struct{
+ 
+ // ForceMergeAllParts runs merge for all the parts in pt.
+ func (pt *partition) ForceMergeAllParts(stopCh <-chan struct{}) error {
++	_, err := pt.tryForceMerge(stopCh)
++	return err
++}
++
++// tryForceMerge reports whether a merge actually ran. A busy partition or
++// insufficient space must not advance the policy sweep watermark.
++func (pt *partition) tryForceMerge(stopCh <-chan struct{}) (bool, error) {
+ 	pws := pt.getAllPartsForMerge()
+ 	if len(pws) == 0 {
+ 		// Nothing to merge.
+-		return nil
++		return false, nil
+ 	}
+ 
+ 	// Check whether there is enough disk space for merging pws.
+@@ -1093,17 +1116,17 @@ func (pt *partition) ForceMergeAllParts(stopCh <-chan struct{}) error {
+ 		freeSpaceNeededBytes := newPartSize - maxOutBytes
+ 		forceMergeLogger.Warnf("cannot initiate force merge for the partition %s; additional space needed: %d bytes", pt.name, freeSpaceNeededBytes)
+ 		pt.releasePartsToMerge(pws)
+-		return nil
++		return false, nil
+ 	}
+ 
+ 	// If len(pws) == 1, then the merge must run anyway.
+ 	// This allows applying the configured retention, removing the deleted series
+ 	// and performing de-duplication if needed.
+ 	if err := pt.mergePartsToFiles(pws, stopCh, bigPartsConcurrencyCh, true); err != nil {
+-		return fmt.Errorf("cannot force merge %d parts from partition %q: %w", len(pws), pt.name, err)
++		return false, fmt.Errorf("cannot force merge %d parts from partition %q: %w", len(pws), pt.name, err)
+ 	}
+ 
+-	return nil
++	return true, nil
+ }
+ 
+ var forceMergeLogger = logger.WithThrottler("forceMerge", time.Minute)
+@@ -1196,7 +1219,7 @@ func (pt *partition) releasePartsToMerge(pws []*partWrapper) {
+ }
+ 
+ func (pt *partition) isFinalDedupNeeded() bool {
+-	dedupInterval := GetDedupInterval()
++	dedupInterval := DedupIntervalAt(pt.tr.MaxTimestamp)
+ 
+ 	pws := pt.GetParts(nil, false)
+ 	minDedupInterval := getMinDedupInterval(pws)
+@@ -1232,12 +1255,20 @@ func getMinDedupInterval(pws []*partWrapper) int64 {
+ // All the parts inside pws must have isInMerge field set to true.
+ // The isInMerge field inside pws parts is set to false before returning from the function.
+ func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFinal, useSparseCache bool) error {
++	return pt.mergeWithDeletion(pws, stopCh, isFinal, useSparseCache, nil)
++}
++func (pt *partition) mergeWithDeletion(pws []*partWrapper, stopCh <-chan struct{}, isFinal, useSparseCache bool, deletion *rangeDeletion) error {
++	return pt.mergeLocal(pws, stopCh, isFinal, useSparseCache, deletion, nil)
++}
++func (pt *partition) mergeLocal(pws []*partWrapper, stopCh <-chan struct{}, isFinal, useSparseCache bool, deletion *rangeDeletion, job *localJob) error {
+ 	if len(pws) == 0 {
+ 		logger.Panicf("BUG: empty pws cannot be passed to mergeParts()")
+ 	}
+ 
+ 	assertIsInMerge(pws)
+-	defer pt.releasePartsToMerge(pws)
++	if deletion == nil {
++		defer pt.releasePartsToMerge(pws)
++	}
+ 
+ 	startTime := time.Now()
+ 
+@@ -1246,7 +1277,7 @@ func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFi
+ 	mergeIdx := pt.nextMergeIdx()
+ 	dstPartPath := pt.getDstPartPath(dstPartType, mergeIdx)
+ 
+-	if !isDedupEnabled() && isFinal && len(pws) == 1 && pws[0].mp != nil {
++	if deletion == nil && !isDedupEnabled() && isFinal && len(pws) == 1 && pws[0].mp != nil {
+ 		// Fast path: flush a single in-memory part to disk.
+ 		mp := pws[0].mp
+ 		mp.MustStoreToDisk(dstPartPath)
+@@ -1284,12 +1315,17 @@ func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFi
+ 	}
+ 
+ 	// Merge source parts to destination part.
++	bsw.local = job
++	bsw.deletion = deletion
+ 	ph, err := pt.mergePartsInternal(dstPartPath, bsw, bsrs, dstPartType, stopCh, currentTimestamp, useSparseCache)
+ 	putBlockStreamWriter(bsw)
+ 	for _, bsr := range bsrs {
+ 		putBlockStreamReader(bsr)
+ 	}
+ 	if err != nil {
++		if job != nil && dstPartPath != "" {
++			fs.MustRemoveDir(dstPartPath)
++		}
+ 		return err
+ 	}
+ 	if mpNew != nil {
+@@ -1302,6 +1338,11 @@ func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFi
+ 
+ 	// Atomically swap the source parts with the newly created part.
+ 	pwNew := pt.openCreatedPart(ph, pws, mpNew, dstPartPath)
++	if deletion != nil {
++		deletion.staged = pwNew
++		deletion.kind = dstPartType
++		return nil
++	}
+ 
+ 	dstRowsCount := uint64(0)
+ 	dstBlocksCount := uint64(0)
+@@ -1421,18 +1462,30 @@ func (pt *partition) mergePartsInternal(dstPartPath string, bsw *blockStreamWrit
+ 	default:
+ 		logger.Panicf("BUG: unknown partType=%d", dstPartType)
+ 	}
+-	retentionDeadline := currentTimestamp - pt.s.retentionMsecs
++	bsw.currentMS = currentTimestamp
++	bsw.globalDeadline = currentTimestamp - pt.s.retentionMsecs
++	policy := currentLocal()
++	if bsw.local != nil {
++		policy = bsw.local.c
++	}
++	retentionDeadlineFunc := pt.s.makeRetentionDeadlineFunc(pt.idb, currentTimestamp, policy)
+ 	activeMerges.Add(1)
+ 	_ = useSparseCache // unused in OSS version.
+ 	dmis := pt.idb.getDeletedMetricIDs()
+-	err := mergeBlockStreams(&ph, bsw, bsrs, stopCh, dmis, retentionDeadline, rowsMerged, rowsDeleted)
++	deleting := bsw.deletion != nil
++	err := mergeBlockStreamsWithRetention(&ph, bsw, bsrs, stopCh, dmis, retentionDeadlineFunc, rowsMerged, rowsDeleted)
+ 	activeMerges.Add(-1)
+ 	mergesCount.Add(1)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("cannot merge %d parts to %s: %w", len(bsrs), dstPartPath, err)
+ 	}
+ 	if dstPartPath != "" {
+-		ph.MinDedupInterval = GetDedupInterval()
++		if policy != nil && !deleting {
++			ph.LocalPolicy = policy.expiryKey
++		}
++		if !deleting {
++			ph.MinDedupInterval = DedupIntervalAt(ph.MaxTimestamp)
++		}
+ 		ph.MustWriteMetadata(dstPartPath)
+ 	}
+ 	return &ph, nil
+diff --git a/lib/storage/search.go b/lib/storage/search.go
+index 311fbbc..0e5d372 100644
+--- a/lib/storage/search.go
++++ b/lib/storage/search.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local r3. See bundled attribution.
+ package storage
+ 
+ import (
+@@ -244,7 +245,9 @@ func (s *Search) Init(qt *querytracer.Tracer, storage *Storage, tfss []*TagFilte
+ 	// It is ok to call Init on non-nil err.
+ 	// Init must be called before returning because it will fail
+ 	// on Search.MustClose otherwise.
++	storage.publishMu.RLock()
+ 	s.ts.Init(storage.tb, tsids, tr)
++	storage.publishMu.RUnlock()
+ 	qt.Printf("search for parts with data for %d series", len(tsids))
+ 	if err != nil {
+ 		s.err = err
+@@ -325,8 +328,10 @@ func (s *Search) NextMetricBlock() bool {
+ 
+ // SearchQuery is used for sending search queries from vmselect to vmstorage.
+ type SearchQuery struct {
+-	AccountID uint32
+-	ProjectID uint32
++	// Local single-node deletion only. Never serialized.
++	DeleteSamplesOnly bool
++	AccountID         uint32
++	ProjectID         uint32
+ 
+ 	// TenantTokens and IsMultiTenant is artificial fields
+ 	// they're only exist at runtime and cannot be transferred
+diff --git a/lib/storage/storage.go b/lib/storage/storage.go
+index 894aac7..ab39e2b 100644
+--- a/lib/storage/storage.go
++++ b/lib/storage/storage.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local v1.158.0-r1 (2026-12-18). See bundled attribution.
+ package storage
+ 
+ import (
+@@ -41,6 +42,12 @@ const (
+ 
+ // Storage represents TSDB storage.
+ type Storage struct {
++	visibilityInterval time.Duration
++	// Range deletion serializes destructive operations. Publication and capture
++	// have separate barriers so reads and writes can proceed during staging.
++	deleteMu          sync.Mutex
++	captureMu         sync.RWMutex
++	publishMu         sync.RWMutex
+ 	rowsReceivedTotal atomic.Uint64
+ 	rowsAddedTotal    atomic.Uint64
+ 
+@@ -63,6 +70,7 @@ type Storage struct {
+ 
+ 	path                        string
+ 	cachePath                   string
++	retentionFilters            []*retentionFilter
+ 	retentionMsecs              int64
+ 	futureRetentionMsecs        int64
+ 	maxBackfillAgeMsecs         int64
+@@ -163,6 +171,8 @@ type Storage struct {
+ 
+ // OpenOptions optional args for MustOpenStorage
+ type OpenOptions struct {
++	VisibilityInterval          time.Duration
++	RetentionFilters            []string
+ 	Retention                   time.Duration
+ 	FutureRetention             time.Duration
+ 	MaxBackfillAge              time.Duration
+@@ -198,6 +208,7 @@ func MustOpenStorage(path string, opts OpenOptions) *Storage {
+ 		idbPrefillStart = time.Hour
+ 	}
+ 	s := &Storage{
++		visibilityInterval:          opts.VisibilityInterval,
+ 		path:                        path,
+ 		cachePath:                   filepath.Join(path, cacheDirname),
+ 		retentionMsecs:              retention.Milliseconds(),
+@@ -208,6 +219,18 @@ func MustOpenStorage(path string, opts OpenOptions) *Storage {
+ 		idbPrefillStartSeconds:      idbPrefillStart.Milliseconds() / 1000,
+ 	}
+ 	s.logNewSeries.Store(opts.LogNewSeries)
++	if len(opts.RetentionFilters) > 0 {
++		filters, err := parseRetentionFilters(opts.RetentionFilters)
++		if err != nil {
++			logger.Panicf("FATAL: cannot parse -retentionFilter: %s", err)
++		}
++		for _, rf := range filters {
++			if rf.retentionMs > s.retentionMsecs {
++				logger.Panicf("retentionFilter cannot exceed retentionPeriod")
++			}
++		}
++		s.retentionFilters = filters
++	}
+ 
+ 	fs.MustMkdirIfNotExist(path)
+ 
+@@ -288,6 +311,8 @@ func MustOpenStorage(path string, opts OpenOptions) *Storage {
+ 
+ 	// Load data
+ 	tablePath := filepath.Join(path, dataDirname)
++	mustRecoverRangeDelete(s.path)
++	startLocalPolicy(s.path)
+ 	tb := mustOpenTable(tablePath, s)
+ 	s.tb = tb
+ 
+@@ -416,6 +441,8 @@ func (s *Storage) DebugFlush() {
+ // The method panics in case of any error since it does not accept any user
+ // input and therefore the error is not recoverable.
+ func (s *Storage) MustCreateSnapshot() string {
++	s.deleteMu.Lock()
++	defer s.deleteMu.Unlock()
+ 	logger.Infof("creating Storage snapshot for %q...", s.path)
+ 	startTime := time.Now()
+ 
+@@ -734,6 +761,49 @@ func (s *Storage) IsReadOnly() bool {
+ 	return s.isReadOnly.Load()
+ }
+ 
++// makeRetentionDeadlineFunc returns a function that, given a metricID, returns
++// the earliest timestamp (in milliseconds) that should be retained during a merge.
++// When retentionFilters are configured, the function looks up the MetricName for
++// each metricID and applies the shortest matching filter. The global deadline is used
++// as a floor so that per-filter deadlines can never be more permissive than the
++// global retention period.
++func (s *Storage) makeRetentionDeadlineFunc(idb *indexDB, currentTimestamp int64, c *localConfig) func(metricID, date uint64) int64 {
++	globalDeadline := currentTimestamp - s.retentionMsecs
++	if c == nil && len(s.retentionFilters) == 0 {
++		return func(_, _ uint64) int64 { return globalDeadline }
++	}
++	return func(metricID, date uint64) int64 {
++		data, ok := idb.searchMetricName(nil, metricID, false)
++		if !ok {
++			legacy := s.getLegacyIndexDBs()
++			defer s.putLegacyIndexDBs(legacy)
++			ms := metricNameSearch{storage: s, legacyIDBs: legacy}
++			data, ok = ms.search(nil, metricID)
++		}
++		if !ok {
++			return globalDeadline
++		}
++		var mn MetricName
++		if err := mn.Unmarshal(data); err != nil {
++			return globalDeadline
++		}
++		if c != nil {
++			if ttl := c.ttl(&mn); ttl > 0 {
++				return max(globalDeadline, currentTimestamp-ttl)
++			}
++			return globalDeadline
++		}
++		best := globalDeadline
++		for _, rf := range s.retentionFilters {
++			if rf.matchMetricName(&mn) {
++				deadline := currentTimestamp - rf.retentionMs
++				best = max(best, deadline)
++			}
++		}
++		return best
++	}
++}
++
+ func (s *Storage) startFreeDiskSpaceWatcher() {
+ 	f := func() {
+ 		freeSpaceBytes := fs.MustGetFreeSpace(s.path)
+@@ -1350,6 +1420,8 @@ var ErrDeadlineExceeded = fmt.Errorf("deadline exceeded")
+ // If legacy indexDBs are present, the method will also delete the metricIDs
+ // from them.
+ func (s *Storage) DeleteSeries(qt *querytracer.Tracer, tfss []*TagFilters, maxMetrics int) (int, error) {
++	s.deleteMu.Lock()
++	defer s.deleteMu.Unlock()
+ 	qt = qt.NewChild("delete series: filters=%s, maxMetrics=%d", tfss, maxMetrics)
+ 	defer qt.Done()
+ 
+@@ -1660,6 +1732,8 @@ func (s *Storage) ForceMergePartitions(partitionNamePrefix string) error {
+ // The caller should limit the number of concurrent AddRows calls to the number
+ // of available CPU cores in order to limit memory usage.
+ func (s *Storage) AddRows(mrs []MetricRow, precisionBits uint8) {
++	s.captureMu.RLock()
++	defer s.captureMu.RUnlock()
+ 	if len(mrs) == 0 {
+ 		return
+ 	}
+@@ -1760,6 +1834,8 @@ func (s *Storage) adjustTimeRange(searchTR, idbTR TimeRange) TimeRange {
+ // The the MetricRow.Timestamp is used for registering the metric name at the given day according to the timestamp.
+ // Th MetricRow.Value field is ignored.
+ func (s *Storage) RegisterMetricNames(qt *querytracer.Tracer, mrs []MetricRow) {
++	s.captureMu.RLock()
++	defer s.captureMu.RUnlock()
+ 	qt = qt.NewChild("registering %d series", len(mrs))
+ 	defer qt.Done()
+ 	var metricNameBuf []byte
+diff --git a/lib/storage/table.go b/lib/storage/table.go
+index b211604..d3565f5 100644
+--- a/lib/storage/table.go
++++ b/lib/storage/table.go
+@@ -1,3 +1,4 @@
++// Modified for vm-local v1.158.0-r1 (2026-12-18). See bundled attribution.
+ package storage
+ 
+ import (
+@@ -491,7 +492,11 @@ func (tb *table) startHistoricalMergeWatcher() {
+ }
+ 
+ func (tb *table) historicalMergeWatcher() {
+-	if !isDedupEnabled() {
++	if admin != nil {
++		tb.localWatcher()
++		return
++	}
++	if !isDedupEnabled() && len(tb.s.retentionFilters) == 0 {
+ 		// Deduplication and retentionFilters are disabled.
+ 		return
+ 	}
+@@ -504,23 +509,11 @@ func (tb *table) historicalMergeWatcher() {
+ 
+ 		var ptwsToMerge []*partitionWrapper
+ 		for _, ptw := range ptws {
+-			if ptw.pt.name == currentPartitionName {
+-				// Do not run force merge for the current month.
+-				// For the current month, the samples are continuously
+-				// deduplicated and retention filters applied by the background in-memory, small, and big part
+-				// merge tasks. See:
+-				// - partition.mergeParts() in partition.go and
+-				// - Block.deduplicateSamplesDuringMerge() in block.go.
+-				// - blockStreamMerger.getRetentionDeadline() in block_stream_merger.go
+-				continue
+-			}
+-			mergeScheduled := false
+-			if ptw.pt.isFinalDedupNeeded() {
+-				// mark partition with final deduplication marker
+-				ptw.pt.isDedupScheduled.Store(true)
+-				mergeScheduled = true
+-			}
++			pt := ptw.pt
++			sweep := pt.policySweepDue(timestamp)
++			mergeScheduled := sweep || (pt.name != currentPartitionName && pt.isFinalDedupNeeded())
+ 			if mergeScheduled {
++				pt.isDedupScheduled.Store(true)
+ 				ptwsToMerge = append(ptwsToMerge, ptw)
+ 			}
+ 		}
+@@ -530,13 +523,15 @@ func (tb *table) historicalMergeWatcher() {
+ 			var logContext []string
+ 			var logErrContext []string
+ 			if pt.isDedupScheduled.Load() {
+-				logContext = append(logContext, "removing duplicate samples")
+-				logErrContext = append(logErrContext, "remove duplicate samples")
++				logContext = append(logContext, "applying retention and deduplication")
++				logErrContext = append(logErrContext, "apply retention and deduplication")
+ 			}
+ 
+ 			logger.Infof("start %s for partition (%s, %s)", strings.Join(logContext, " and "), pt.bigPartsPath, pt.smallPartsPath)
+-			if err := pt.ForceMergeAllParts(tb.stopCh); err != nil {
++			if ran, err := pt.tryForceMerge(tb.stopCh); err != nil {
+ 				logger.Errorf("cannot %s for partition (%s, %s): %s", strings.Join(logErrContext, " and "), pt.bigPartsPath, pt.smallPartsPath, err)
++			} else if ran {
++				pt.lastPolicySweep = timestamp
+ 			}
+ 			logger.Infof("finished %s for partition (%s, %s) in %.3f seconds", strings.Join(logContext, " and "), pt.bigPartsPath, pt.smallPartsPath, time.Since(t).Seconds())
+ 
