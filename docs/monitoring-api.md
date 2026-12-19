@@ -55,14 +55,14 @@ curl -fsS http://127.0.0.1:8428/metrics | grep '^vm_local_'
 
 The reload endpoint reuses the rollup cache reset authorization and CSRF checks. Restrict its network access. The response includes source (api, cache or yaml), changed, api_rules and degraded. A successful response with degraded=true means fallback is in use. Invalid local YAML keeps the active policy on reload and prevents startup when no valid local base exists. A changed policy is published atomically under the query gate with a rollup cache reset. An active maintenance job keeps its original policy. Reload cannot restore discarded samples or guarantee recomputation of completed groups.
 
-A valid response is stored in `/data/adminstalk/downsampling-cache.json` using an atomic file replacement and checksum. The last accepted document has no time limit. After a network or validation failure the service uses its previous document, or YAML alone if none is available. The file is associated with a hash of the URL. Changing or clearing the URL prevents reuse of an unrelated cache. Protect this directory and its backups.
+A changed, valid response is stored in `/data/adminstalk/downsampling-cache.json` using an atomic file replacement and checksum. The last accepted document has no time limit. After a network or validation failure the service uses its previous document, or YAML alone if none is available. The file is associated with a hash of the URL. Changing or clearing the URL prevents reuse of an unrelated cache. Protect this directory and its backups.
 
 ## Metrics
 
 | Name | Interpretation |
 | --- | --- |
 | vm_local_downsampling_api_up | 1 after the last successful API fetch and validation, 0 when offline or disabled |
-| vm_local_downsampling_api_last_success_timestamp | Unix seconds of last successful refresh, restored from cache on restart |
+| vm_local_downsampling_api_last_success_timestamp | Unix seconds of the latest successful poll. An offline restart restores the timestamp of the last cache write, which may be older |
 | vm_local_downsampling_cache_active | 1 when serving cached remote rules during an outage |
 | vm_local_downsampling_api_errors_total | Failed downloads or API validation attempts |
 | vm_local_downsampling_rules_active | Loaded API and local selectors including raw exceptions, not distinct series |

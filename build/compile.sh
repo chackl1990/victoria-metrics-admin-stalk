@@ -60,8 +60,8 @@ esac
 stage=index-adapter
 if grep -Fq 'func (db *indexDB) searchMetricName(dst []byte, metricID uint64, noCache bool)' lib/storage/index_db.go; then
   echo "[INFO] stage=index-adapter using legacy metric lookup"
-  sed -i '/func .*makeRetentionDeadlineFunc(/,/^}/s/nil, date, metricID/nil, metricID/g' lib/storage/storage.go
-  sed -i '/func .*localJob) method(/,/^}/{ /date := uint64/d; s/nil, date, id/nil, id/g; }' lib/storage/admin_worker.go
+  sed -i '/func .*makeRetentionDeadlineFunc(/,/^}/s/, date, metricID/, metricID/g' lib/storage/storage.go
+  sed -i '/func .*localJob) method(/,/^}/{ /date := uint64/d; s/, date, id/, id/g; }' lib/storage/admin_worker.go
 fi
 go version
 stage=compile

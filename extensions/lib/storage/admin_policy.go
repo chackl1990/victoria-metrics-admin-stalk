@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"time"
 
 	"gopkg.in/yaml.v2"
@@ -24,18 +25,19 @@ type maintenance struct {
 	Pause         int `yaml:"pause_seconds"`
 }
 type localConfig struct {
-	changed     chan struct{} // closed when a new policy is published
-	remote      []remoteRule
-	minTTL      int64
-	expiryKey   string
-	Version     int
-	Periods     []string
-	Fallback    string
-	Expire      []string `yaml:"expire_without_sampling"`
-	Maintenance maintenance
-	Rules       []localRule
-	short       []*retentionFilter
-	tiers       [2]DownsamplingPeriod
+	changed              chan struct{} // closed when a new policy is published
+	remote               []remoteRule
+	localIndex, apiIndex *selectorIndex
+	minTTL               int64
+	expiryKey            string
+	Version              int
+	Periods              []string
+	Fallback             string
+	Expire               []string `yaml:"expire_without_sampling"`
+	Maintenance          maintenance
+	Rules                []localRule
+	short                []*retentionFilter
+	tiers                [2]DownsamplingPeriod
 }
 
 // Immutable after startup. Do not mix the two downsampling engines.
@@ -53,7 +55,9 @@ func LoadLocalConfig(path string) ([]string, error) {
 	if err := manager.configure(path); err != nil {
 		return nil, err
 	}
-	admin = c
+	// Keep only the enable marker here so superseded policies can be collected.
+	admin = &localConfig{}
+	manager.seed(data, c)
 	live.Store(c)
 	return c.Expire, nil
 }
@@ -104,6 +108,7 @@ func parseLocal(data []byte) (*localConfig, error) {
 			return nil, fmt.Errorf("%s: %w", r.Name, err)
 		}
 	}
+	c.localIndex = newSelectorIndex(len(c.Rules), func(i int) *retentionFilter { return &c.Rules[i].compiled })
 	c.attach(nil)
 	return c, nil
 }
@@ -113,6 +118,16 @@ func (c *localConfig) method(mn *MetricName) string {
 			return "raw"
 		}
 		return hit.Primary
+	}
+	if idx := c.localIndex; idx != nil {
+		if list := idx.candidates(mn.MetricGroup); list != nil {
+			for _, i := range list {
+				if c.Rules[i].compiled.matchMetricName(mn) {
+					return c.Rules[i].Primary
+				}
+			}
+			return c.Fallback
+		}
 	}
 	for i := range c.Rules {
 		r := &c.Rules[i]
@@ -215,51 +230,116 @@ func LocalQuery(mn *MetricName, ts []int64, vs []float64) ([]int64, []float64) {
 	}
 	return currentLocal().query(mn, ts, vs, time.Now().UnixMilli())
 }
+
+// A bucket is eligible only once its entire UTC interval has aged out.
 func (c *localConfig) query(mn *MetricName, ts []int64, vs []float64, now int64) ([]int64, []float64) {
-	if len(ts) == 0 {
+	if len(ts) == 0 || ts[0] >= now-c.minTTL && ts[0] >= now-c.tiers[0].Offset {
 		return ts, vs
 	}
 	if ts[0] < now-c.minTTL {
 		if ttl := c.ttl(mn); ttl > 0 {
-			i := 0
-			for i < len(ts) && ts[i] < now-ttl {
-				i++
-			}
+			cutoff := now - ttl
+			i := sort.Search(len(ts), func(i int) bool { return ts[i] >= cutoff })
 			ts, vs = ts[i:], vs[i:]
-			if len(ts) == 0 {
-				return ts, vs
+		}
+	}
+	if len(ts) < 2 || ts[0] >= now-c.tiers[0].Offset {
+		return ts, vs
+	}
+	// Input is sorted. Split at most twice instead of computing a tier for
+	// every point. Only compact the historical prefix, keeping raw data intact.
+	mode := ""
+	written, begin := 0, 0
+	for k := 1; k >= 0; k-- {
+		tier := c.tiers[k]
+		cutoff := now - tier.Offset
+		if ts[begin] >= cutoff {
+			continue
+		}
+		cutoff -= cutoff % tier.Interval
+		end := len(ts)
+		if ts[end-1] >= cutoff {
+			end = begin + sort.Search(end-begin, func(i int) bool { return ts[begin+i] >= cutoff })
+		}
+		x, y := ts[begin:end], vs[begin:end]
+		if needsFold(x, tier.Interval) {
+			if mode == "" {
+				mode = c.method(mn)
+				if mode == "raw" {
+					return ts, vs
+				}
+			}
+			// Five-minute means are means of observed minute means. Last values
+			// can be taken directly at the destination width.
+			if k == 1 && mode == "avg" {
+				// Keep intermediate means inside the fold. Overflow in an
+				// intermediate value must not create a new stale marker.
+				f := localFold{c: c, mode: mode, ts: x[:0], vs: y[:0]}
+				for i, t := range x {
+					f.push(t, y[i], 2)
+				}
+				f.finish()
+				x, y = f.ts, f.vs
+			} else {
+				n := compactLocal(x, y, tier.Interval, mode == "avg")
+				x, y = x[:n], y[:n]
 			}
 		}
+		if written != begin {
+			copy(ts[written:], x)
+			copy(vs[written:], y)
+		}
+		written += len(x)
+		begin = end
+		if begin == len(ts) {
+			break
+		}
 	}
-	if c.stage(ts[0], now) == 0 {
+	if written == begin {
 		return ts, vs
 	}
-	// Skip rule evaluation for already compacted / sparse series.
-	need := false
+	copy(ts[written:], ts[begin:])
+	copy(vs[written:], vs[begin:])
+	n := written + len(ts) - begin
+	return ts[:n], vs[:n]
+}
+
+func needsFold(ts []int64, width int64) bool {
 	for i := 1; i < len(ts); i++ {
-		k := c.stage(ts[i], now)
-		if k == 0 {
-			break
-		}
-		w := c.tiers[k-1].Interval
-		if ts[i-1]/w == ts[i]/w {
-			need = true
-			break
+		if ts[i]-ts[i-1] < width && ts[i-1]/width == ts[i]/width {
+			return true
 		}
 	}
-	if !need {
-		return ts, vs
+	return false
+}
+
+// Compact in place, preserving the last real timestamp and treating stale
+// markers and infinities as strict boundaries, as in the streaming worker.
+func compactLocal(ts []int64, vs []float64, width int64, avg bool) int {
+	n := 0
+	for i := 0; i < len(ts); {
+		j := i + 1
+		v := vs[i]
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && j < len(ts) && ts[j]-ts[i] < width {
+			end := (ts[i]/width + 1) * width
+			for j < len(ts) && ts[j] < end {
+				next := vs[j]
+				if math.IsNaN(next) || math.IsInf(next, 0) {
+					break
+				}
+				if avg {
+					v += (next - v) / float64(j-i+1)
+				} else {
+					v = next
+				}
+				j++
+			}
+		}
+		ts[n], vs[n] = ts[j-1], v
+		n++
+		i = j
 	}
-	mode := c.method(mn)
-	if mode == "raw" {
-		return ts, vs
-	}
-	f := localFold{c: c, mode: mode, ts: ts[:0], vs: vs[:0]}
-	for i, t := range ts {
-		f.push(t, vs[i], c.stage(t, now))
-	}
-	f.finish()
-	return f.ts, f.vs
+	return n
 }
 
 // FilterLocalExport also covers streaming/native export where results
@@ -284,10 +364,10 @@ func FilterLocalExport(mn *MetricName, b *Block) (bool, error) {
 	if err := b.UnmarshalData(); err != nil {
 		return false, err
 	}
-	i := 0
-	for i < len(b.timestamps) && b.timestamps[i] < cutoff {
-		i++
+	if b.bh.MinTimestamp >= cutoff {
+		return false, nil
 	}
+	i := sort.Search(len(b.timestamps), func(i int) bool { return b.timestamps[i] >= cutoff })
 	if i == len(b.timestamps) {
 		return true, nil
 	}

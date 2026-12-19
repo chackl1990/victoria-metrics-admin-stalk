@@ -32,16 +32,15 @@ type simpleMatcher struct {
 	key        string // empty string means __name__ (MetricGroup)
 	value      string
 	isNegative bool
-	reMatch    func(s string) bool // non-nil when isRegexp
+	reMatch    func([]byte) bool // non-nil when isRegexp
 }
 
 func (m *simpleMatcher) match(val []byte) bool {
-	s := string(val)
 	var matched bool
 	if m.reMatch != nil {
-		matched = m.reMatch(s)
+		matched = m.reMatch(val)
 	} else {
-		matched = s == m.value
+		matched = string(val) == m.value
 	}
 	if m.isNegative {
 		return !matched
@@ -146,7 +145,7 @@ func parseLabelSelector(selector string) ([][]simpleMatcher, error) {
 				if err != nil {
 					return nil, fmt.Errorf("cannot compile regexp %q: %w", lf.Value, err)
 				}
-				m.reMatch = re.MatchString
+				m.reMatch = re.Match
 			}
 			matchers = append(matchers, m)
 		}

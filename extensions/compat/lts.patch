@@ -561,7 +561,7 @@ index 42c037e..3ffdfe2 100644
  	ph.BlocksCount = 0
  	ph.MinTimestamp = (1 << 63) - 1
 diff --git a/lib/storage/partition.go b/lib/storage/partition.go
-index de15112..b71cdc4 100644
+index de15112..31bdb9e 100644
 --- a/lib/storage/partition.go
 +++ b/lib/storage/partition.go
 @@ -1,3 +1,4 @@
@@ -573,7 +573,7 @@ index de15112..b71cdc4 100644
  
  // partition represents a partition.
  type partition struct {
-+	visibilityDirty      atomic.Bool
++	visibilityWake       chan struct{}
  	activeInmemoryMerges atomic.Int64
  	activeSmallMerges    atomic.Int64
  	activeBigMerges      atomic.Int64
@@ -585,43 +585,71 @@ index de15112..b71cdc4 100644
  
  	mergeIdx atomic.Uint64
  
-@@ -470,6 +473,9 @@ func (pt *partition) AddRows(rows []rawRow) {
+@@ -470,6 +473,12 @@ func (pt *partition) AddRows(rows []rawRow) {
  	}
  
  	pt.rawRows.addRows(pt.flushRowssToInmemoryParts, rows)
 +	if pt.s.visibilityInterval > 0 {
-+		pt.visibilityDirty.Store(true)
++		select {
++		case pt.visibilityWake <- struct{}{}:
++		default:
++		}
 +	}
  }
  
  var isDebug = false
-@@ -1005,6 +1011,9 @@ func (pt *partition) inmemoryPartsFlusher() {
+@@ -942,6 +951,9 @@ func (pt *partition) startBigPartsMergerLocked() {
+ }
+ 
+ func (pt *partition) startPendingRowsFlusher() {
++	if pt.s.visibilityInterval > 0 {
++		pt.visibilityWake = make(chan struct{}, 1)
++	}
+ 	pt.wg.Go(pt.pendingRowsFlusher)
+ }
+ 
+@@ -1004,8 +1016,38 @@ func (pt *partition) inmemoryPartsFlusher() {
+ 
  func (pt *partition) pendingRowsFlusher() {
  	// Do not add jitter to d in order to guarantee the flush interval
- 	d := pendingRowsFlushInterval
-+	if pt.s.visibilityInterval > 0 {
-+		d = pt.s.visibilityInterval
+-	d := pendingRowsFlushInterval
+-	ticker := time.NewTicker(d)
++	if d := pt.s.visibilityInterval; d > 0 {
++		// Sleep indefinitely on idle partitions. Coalesce writes until the
++		// next interval boundary. Writes during DebugFlush queue another pass.
++		anchor := time.Now()
++		var timer *time.Timer
++		for {
++			select {
++			case <-pt.stopCh:
++				return
++			case <-pt.visibilityWake:
++			}
++			wait := d - time.Since(anchor)%d
++			if timer == nil {
++				timer = time.NewTimer(wait)
++			} else {
++				timer.Reset(wait)
++			}
++			select {
++			case <-pt.stopCh:
++				timer.Stop()
++				return
++			case <-timer.C:
++			}
++			select {
++			case <-pt.visibilityWake:
++			default:
++			}
++			pt.DebugFlush()
++			pt.idb.tb.PublishIndexChanges()
++		}
 +	}
- 	ticker := time.NewTicker(d)
++	ticker := time.NewTicker(pendingRowsFlushInterval)
  	defer ticker.Stop()
  	for {
-@@ -1012,7 +1021,14 @@ func (pt *partition) pendingRowsFlusher() {
- 		case <-pt.stopCh:
- 			return
- 		case <-ticker.C:
--			pt.flushPendingRows(false)
-+			if pt.s.visibilityInterval > 0 {
-+				if pt.visibilityDirty.Swap(false) {
-+					pt.DebugFlush()
-+					pt.idb.tb.PublishIndexChanges()
-+				}
-+			} else {
-+				pt.flushPendingRows(false)
-+			}
- 		}
- 	}
- }
-@@ -1080,10 +1096,17 @@ func (pt *partition) mergePartsToFiles(pws []*partWrapper, stopCh <-chan struct{
+ 		select {
+@@ -1080,10 +1122,17 @@ func (pt *partition) mergePartsToFiles(pws []*partWrapper, stopCh <-chan struct{
  
  // ForceMergeAllParts runs merge for all the parts in pt.
  func (pt *partition) ForceMergeAllParts(stopCh <-chan struct{}) error {
@@ -640,7 +668,7 @@ index de15112..b71cdc4 100644
  	}
  
  	// Check whether there is enough disk space for merging pws.
-@@ -1093,17 +1116,17 @@ func (pt *partition) ForceMergeAllParts(stopCh <-chan struct{}) error {
+@@ -1093,17 +1142,17 @@ func (pt *partition) ForceMergeAllParts(stopCh <-chan struct{}) error {
  		freeSpaceNeededBytes := newPartSize - maxOutBytes
  		forceMergeLogger.Warnf("cannot initiate force merge for the partition %s; additional space needed: %d bytes", pt.name, freeSpaceNeededBytes)
  		pt.releasePartsToMerge(pws)
@@ -661,7 +689,7 @@ index de15112..b71cdc4 100644
  }
  
  var forceMergeLogger = logger.WithThrottler("forceMerge", time.Minute)
-@@ -1196,7 +1219,7 @@ func (pt *partition) releasePartsToMerge(pws []*partWrapper) {
+@@ -1196,7 +1245,7 @@ func (pt *partition) releasePartsToMerge(pws []*partWrapper) {
  }
  
  func (pt *partition) isFinalDedupNeeded() bool {
@@ -670,7 +698,7 @@ index de15112..b71cdc4 100644
  
  	pws := pt.GetParts(nil, false)
  	minDedupInterval := getMinDedupInterval(pws)
-@@ -1232,12 +1255,20 @@ func getMinDedupInterval(pws []*partWrapper) int64 {
+@@ -1232,12 +1281,20 @@ func getMinDedupInterval(pws []*partWrapper) int64 {
  // All the parts inside pws must have isInMerge field set to true.
  // The isInMerge field inside pws parts is set to false before returning from the function.
  func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFinal, useSparseCache bool) error {
@@ -692,7 +720,7 @@ index de15112..b71cdc4 100644
  
  	startTime := time.Now()
  
-@@ -1246,7 +1277,7 @@ func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFi
+@@ -1246,7 +1303,7 @@ func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFi
  	mergeIdx := pt.nextMergeIdx()
  	dstPartPath := pt.getDstPartPath(dstPartType, mergeIdx)
  
@@ -701,7 +729,7 @@ index de15112..b71cdc4 100644
  		// Fast path: flush a single in-memory part to disk.
  		mp := pws[0].mp
  		mp.MustStoreToDisk(dstPartPath)
-@@ -1284,12 +1315,17 @@ func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFi
+@@ -1284,12 +1341,17 @@ func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFi
  	}
  
  	// Merge source parts to destination part.
@@ -719,7 +747,7 @@ index de15112..b71cdc4 100644
  		return err
  	}
  	if mpNew != nil {
-@@ -1302,6 +1338,11 @@ func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFi
+@@ -1302,6 +1364,11 @@ func (pt *partition) mergeParts(pws []*partWrapper, stopCh <-chan struct{}, isFi
  
  	// Atomically swap the source parts with the newly created part.
  	pwNew := pt.openCreatedPart(ph, pws, mpNew, dstPartPath)
@@ -731,7 +759,7 @@ index de15112..b71cdc4 100644
  
  	dstRowsCount := uint64(0)
  	dstBlocksCount := uint64(0)
-@@ -1421,18 +1462,30 @@ func (pt *partition) mergePartsInternal(dstPartPath string, bsw *blockStreamWrit
+@@ -1421,18 +1488,42 @@ func (pt *partition) mergePartsInternal(dstPartPath string, bsw *blockStreamWrit
  	default:
  		logger.Panicf("BUG: unknown partType=%d", dstPartType)
  	}
@@ -742,13 +770,25 @@ index de15112..b71cdc4 100644
 +	if bsw.local != nil {
 +		policy = bsw.local.c
 +	}
-+	retentionDeadlineFunc := pt.s.makeRetentionDeadlineFunc(pt.idb, currentTimestamp, policy)
++	var retentionDeadlineFunc func(uint64, uint64) int64
++	skipExpiry := dstPartType == partInmemory && bsw.deletion == nil && policy != nil && policy.recentParts(bsrs, currentTimestamp)
++	if skipExpiry {
++		deadline := bsw.globalDeadline
++		retentionDeadlineFunc = func(_, _ uint64) int64 { return deadline }
++	} else {
++		retentionDeadlineFunc = pt.s.makeRetentionDeadlineFunc(pt.idb, currentTimestamp, policy)
++	}
  	activeMerges.Add(1)
  	_ = useSparseCache // unused in OSS version.
  	dmis := pt.idb.getDeletedMetricIDs()
 -	err := mergeBlockStreams(&ph, bsw, bsrs, stopCh, dmis, retentionDeadline, rowsMerged, rowsDeleted)
 +	deleting := bsw.deletion != nil
 +	err := mergeBlockStreamsWithRetention(&ph, bsw, bsrs, stopCh, dmis, retentionDeadlineFunc, rowsMerged, rowsDeleted)
++	if skipExpiry {
++		// A single in-memory part can be copied directly to disk. Leave its
++		// expiry unchecked so maintenance applies the earliest possible TTL.
++		ph.LocalChecked = false
++	}
  	activeMerges.Add(-1)
  	mergesCount.Add(1)
  	if err != nil {
@@ -798,7 +838,7 @@ index 311fbbc..0e5d372 100644
  	// TenantTokens and IsMultiTenant is artificial fields
  	// they're only exist at runtime and cannot be transferred
 diff --git a/lib/storage/storage.go b/lib/storage/storage.go
-index 894aac7..ab39e2b 100644
+index 894aac7..26ea122 100644
 --- a/lib/storage/storage.go
 +++ b/lib/storage/storage.go
 @@ -1,3 +1,4 @@
@@ -881,7 +921,7 @@ index 894aac7..ab39e2b 100644
  	logger.Infof("creating Storage snapshot for %q...", s.path)
  	startTime := time.Now()
  
-@@ -734,6 +761,49 @@ func (s *Storage) IsReadOnly() bool {
+@@ -734,6 +761,52 @@ func (s *Storage) IsReadOnly() bool {
  	return s.isReadOnly.Load()
  }
  
@@ -896,18 +936,21 @@ index 894aac7..ab39e2b 100644
 +	if c == nil && len(s.retentionFilters) == 0 {
 +		return func(_, _ uint64) int64 { return globalDeadline }
 +	}
++	// Each merge consumes its blocks serially.
++	var buf []byte
++	var mn MetricName
 +	return func(metricID, date uint64) int64 {
-+		data, ok := idb.searchMetricName(nil, metricID, false)
++		data, ok := idb.searchMetricName(buf[:0], metricID, false)
 +		if !ok {
 +			legacy := s.getLegacyIndexDBs()
 +			defer s.putLegacyIndexDBs(legacy)
 +			ms := metricNameSearch{storage: s, legacyIDBs: legacy}
-+			data, ok = ms.search(nil, metricID)
++			data, ok = ms.search(buf[:0], metricID)
 +		}
 +		if !ok {
 +			return globalDeadline
 +		}
-+		var mn MetricName
++		buf = data
 +		if err := mn.Unmarshal(data); err != nil {
 +			return globalDeadline
 +		}
@@ -931,7 +974,7 @@ index 894aac7..ab39e2b 100644
  func (s *Storage) startFreeDiskSpaceWatcher() {
  	f := func() {
  		freeSpaceBytes := fs.MustGetFreeSpace(s.path)
-@@ -1350,6 +1420,8 @@ var ErrDeadlineExceeded = fmt.Errorf("deadline exceeded")
+@@ -1350,6 +1423,8 @@ var ErrDeadlineExceeded = fmt.Errorf("deadline exceeded")
  // If legacy indexDBs are present, the method will also delete the metricIDs
  // from them.
  func (s *Storage) DeleteSeries(qt *querytracer.Tracer, tfss []*TagFilters, maxMetrics int) (int, error) {
@@ -940,7 +983,7 @@ index 894aac7..ab39e2b 100644
  	qt = qt.NewChild("delete series: filters=%s, maxMetrics=%d", tfss, maxMetrics)
  	defer qt.Done()
  
-@@ -1660,6 +1732,8 @@ func (s *Storage) ForceMergePartitions(partitionNamePrefix string) error {
+@@ -1660,6 +1735,8 @@ func (s *Storage) ForceMergePartitions(partitionNamePrefix string) error {
  // The caller should limit the number of concurrent AddRows calls to the number
  // of available CPU cores in order to limit memory usage.
  func (s *Storage) AddRows(mrs []MetricRow, precisionBits uint8) {
@@ -949,7 +992,7 @@ index 894aac7..ab39e2b 100644
  	if len(mrs) == 0 {
  		return
  	}
-@@ -1760,6 +1834,8 @@ func (s *Storage) adjustTimeRange(searchTR, idbTR TimeRange) TimeRange {
+@@ -1760,6 +1837,8 @@ func (s *Storage) adjustTimeRange(searchTR, idbTR TimeRange) TimeRange {
  // The the MetricRow.Timestamp is used for registering the metric name at the given day according to the timestamp.
  // Th MetricRow.Value field is ignored.
  func (s *Storage) RegisterMetricNames(qt *querytracer.Tracer, mrs []MetricRow) {

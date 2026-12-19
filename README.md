@@ -99,6 +99,12 @@ maintenance:
 
 Both fields are optional integers from 1 to 86400 seconds. Existing policies keep their explicit values. Reloading a timing change accounts for time already spent waiting. Routine API refreshes do not restart the countdown. The schedule controls only this background worker. Manual range deletion, normal storage merges, data flushing and the monitoring API refresh interval are independent.
 
+### CPU and memory use
+
+With the default 500 ms visibility interval, an idle partition waits for a write. Writes share the next flush boundary. The five-minute disk flush setting is independent. In-memory merges skip per-series retention lookups when all samples are newer than the shortest configured retention. Disk merges still record expiry information.
+
+The worker scans part headers and sorts only partitions that might advance to another resolution. It reuses buffers and a pacing timer. Historical queries compact sorted samples in place. Each large rule set has a bounded index of up to 256 metric names. It stores candidate rule positions only. The server checks label values and rule order for every decision.
+
 ## Monitoring rules and reload
 
 The server reads the local YAML first and optionally fetches a complete JSON document by unauthenticated GET at startup and on each refresh. See the [API contract](docs/monitoring-api.md) and [JSON response](docs/rules.example.json).
@@ -109,6 +115,8 @@ The server reads the local YAML first and optionally fetches a complete JSON doc
 VM_RULES_URL=http://monitoring:8080/api/v1/downsampling
 VM_RULES_INTERVAL=15m
 ```
+
+The server compares file and response contents on each refresh. Unchanged YAML and JSON reuse the compiled rules. The server still contacts the monitoring endpoint at each interval and avoids rewriting an intact cache for unchanged rules.
 
 Use a URL reachable from inside the container. Protect this endpoint because a changed response can delete history. Recreate the service after changing environment variables. YAML and JSON edits take effect on the next refresh or via a manual reload.
 
@@ -153,7 +161,7 @@ The wrapper uses version-specific mounts. Use `docker compose stop victoriametri
 
 ## Health and recovery
 
-Compose polls `/health` every 30 seconds with a five-second timeout, three retries and a five-minute start period. HTTP 200 confirms availability only. An unhealthy status alone does not restart a running process.
+Compose polls `/health` every 30 seconds with a five-second timeout, three retries and a five-minute start period. The small probe uses a direct HTTP request to the loopback address with a three-second deadline. HTTP 200 confirms availability only. An unhealthy status alone does not restart a running process.
 
 ```sh
 cat .vm-update/status.json

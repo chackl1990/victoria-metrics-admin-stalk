@@ -28,6 +28,9 @@ var _ = metrics.NewGauge("vm_local_maintenance_active", func() float64 {
 // A single cooperative worker. Charge actual compressed block sizes and
 // elapsed work time, without changing the priority of request goroutines.
 type localJob struct {
+	timer         *time.Timer
+	nameBuf       []byte
+	mn            MetricName
 	preserve      int
 	c             *localConfig
 	pt            *partition
@@ -59,10 +62,16 @@ func (j *localJob) pace(b *Block, w *blockStreamWriter, stop <-chan struct{}) er
 	m := j.c.Maintenance
 	target := max(elapsed*100/time.Duration(m.Work), time.Duration(j.read)*time.Second/time.Duration(m.Read<<20), time.Duration(n-j.written)*time.Second/time.Duration(m.Write<<20))
 	if delay := target - elapsed; delay > 0 {
+		if j.timer == nil {
+			j.timer = time.NewTimer(delay)
+		} else {
+			j.timer.Reset(delay)
+		}
 		select {
 		case <-stop:
+			j.timer.Stop()
 			return errForciblyStopped
-		case <-time.After(delay):
+		case <-j.timer.C:
 		}
 	}
 	j.start = time.Now()
@@ -73,21 +82,21 @@ func (j *localJob) pace(b *Block, w *blockStreamWriter, stop <-chan struct{}) er
 func (j *localJob) method(id uint64, t int64) (string, error) {
 	pt := j.pt
 	date := uint64(t / msecPerDay)
-	data, ok := pt.idb.searchMetricName(nil, date, id, false)
+	data, ok := pt.idb.searchMetricName(j.nameBuf[:0], date, id, false)
 	if !ok {
 		legacy := pt.s.getLegacyIndexDBs()
 		defer pt.s.putLegacyIndexDBs(legacy)
 		ms := metricNameSearch{storage: pt.s, legacyIDBs: legacy}
-		data, ok = ms.search(nil, date, id)
+		data, ok = ms.search(j.nameBuf[:0], date, id)
 	}
 	if !ok {
 		return "", fmt.Errorf("cannot classify metric ID %d", id)
 	}
-	var mn MetricName
-	if err := mn.Unmarshal(data); err != nil {
+	j.nameBuf = data
+	if err := j.mn.Unmarshal(data); err != nil {
 		return "", err
 	}
-	return j.c.method(&mn), nil
+	return j.c.method(&j.mn), nil
 }
 func (j *localJob) flush(w *blockStreamWriter, ph *partHeader, final bool) {
 	f := &j.fold
@@ -206,59 +215,50 @@ func needStop(ch <-chan struct{}) bool {
 
 // Reserve only disk parts. Connected components of overlapping target
 // buckets must be merged together, otherwise a bucket can span files.
-type localPlan struct {
-	parts []*partWrapper
-	stage int
+func (c *localConfig) shortDue(pw *partWrapper, now int64) bool {
+	h := &pw.p.ph
+	due := h.LocalNextExpiry
+	if !h.LocalChecked || h.LocalPolicy != c.expiryKey {
+		expiry := h.MinTimestamp + c.minTTL
+		if due == 0 || due > expiry {
+			due = expiry
+		}
+	}
+	return due > 0 && due <= now && c.stage(h.MaxTimestamp, now) <= h.LocalStage
 }
 
-func (pt *partition) plans(c *localConfig, now int64, shortOnly bool, first bool) []localPlan {
-	all := append(append([]*partWrapper{}, pt.smallParts...), pt.bigParts...)
-	var plans []localPlan
-	if shortOnly {
-		for _, pw := range all {
-			h := pw.p.ph
-			due := h.LocalNextExpiry
-			if !h.LocalChecked || h.LocalPolicy != c.expiryKey {
-				expiry := h.MinTimestamp + c.minTTL
-				if due == 0 || due > expiry {
-					due = expiry
-				}
-			}
-			if due > 0 && due <= now && c.stage(h.MaxTimestamp, now) <= h.LocalStage {
-				plans = append(plans, localPlan{[]*partWrapper{pw}, 0})
-				if first {
-					return plans
-				}
+// A group cannot be older than any of its members. Only copy and
+// sort the partition if a part could advance to the next tier.
+func (pt *partition) localGroups(dst []*partWrapper, c *localConfig, now int64) []*partWrapper {
+	for _, parts := range [][]*partWrapper{pt.smallParts, pt.bigParts} {
+		for _, pw := range parts {
+			if c.stage(pw.p.ph.MaxTimestamp, now) > pw.p.ph.LocalStage {
+				all := append(append(dst[:0], pt.smallParts...), pt.bigParts...)
+				sort.Slice(all, func(i, k int) bool { return all[i].p.ph.MinTimestamp < all[k].p.ph.MinTimestamp })
+				return all
 			}
 		}
-		return plans
 	}
-	sort.Slice(all, func(i, k int) bool { return all[i].p.ph.MinTimestamp < all[k].p.ph.MinTimestamp })
+	return dst[:0]
+}
+
+func (c *localConfig) nextGroup(all []*partWrapper, now int64) ([]*partWrapper, int) {
 	width := c.tiers[1].Interval
-	for len(all) > 0 {
-		end := all[0].p.ph.MaxTimestamp
-		i := 1
-		for i < len(all) && all[i].p.ph.MinTimestamp/width <= end/width {
-			end = max(end, all[i].p.ph.MaxTimestamp)
-			i++
-		}
-		group := all[:i]
-		all = all[i:]
-		stage := c.stage(end, now)
-		if stage == 0 {
-			continue
-		}
+	end := all[0].p.ph.MaxTimestamp
+	i := 1
+	for i < len(all) && all[i].p.ph.MinTimestamp/width <= end/width {
+		end = max(end, all[i].p.ph.MaxTimestamp)
+		i++
+	}
+	group := all[:i:i]
+	if stage := c.stage(end, now); stage > 0 {
 		for _, pw := range group {
 			if pw.p.ph.LocalStage < stage {
-				plans = append(plans, localPlan{group, stage})
-				if first {
-					return plans
-				}
-				break
+				return group, stage
 			}
 		}
 	}
-	return plans
+	return group, 0
 }
 func (pt *partition) reserveLocal(now int64, shortOnly bool, c *localConfig) ([]*partWrapper, int) {
 	pt.partsLock.Lock()
@@ -266,15 +266,29 @@ func (pt *partition) reserveLocal(now int64, shortOnly bool, c *localConfig) ([]
 	if hasActiveMerges(pt.smallParts) || hasActiveMerges(pt.bigParts) {
 		return nil, 0
 	}
-	plans := pt.plans(c, now, shortOnly, true)
-	if len(plans) == 0 {
+	if shortOnly {
+		for _, parts := range [][]*partWrapper{pt.smallParts, pt.bigParts} {
+			for _, pw := range parts {
+				if c.shortDue(pw, now) {
+					pw.isInMerge = true
+					return []*partWrapper{pw}, 0
+				}
+			}
+		}
 		return nil, 0
 	}
-	p := plans[0]
-	for _, pw := range p.parts {
-		pw.isInMerge = true
+	all := pt.localGroups(nil, c, now)
+	for len(all) > 0 {
+		group, stage := c.nextGroup(all, now)
+		if stage > 0 {
+			for _, pw := range group {
+				pw.isInMerge = true
+			}
+			return group, stage
+		}
+		all = all[len(group):]
 	}
-	return p.parts, p.stage
+	return nil, 0
 }
 
 var pendingJobs = metrics.NewCounter("vm_local_maintenance_pending_jobs")
@@ -288,24 +302,37 @@ func (tb *table) refreshBacklog() uint64 {
 	c := currentLocal()
 	now := time.Now().UnixMilli()
 	var jobs, size, months uint64
+	var scratch []*partWrapper
 	for _, r := range refs {
 		pt := r.pt
 		pt.partsLock.Lock()
-		work := append(pt.plans(c, now, false, false), pt.plans(c, now, true, false)...)
-		seen := map[*partWrapper]bool{}
-		for _, p := range work {
-			if p.stage == 0 && seen[p.parts[0]] {
-				continue
-			}
-			jobs++
-			for _, pw := range p.parts {
-				if !seen[pw] {
+		before := jobs
+		scratch = pt.localGroups(scratch, c, now)
+		countExpiry := func(parts []*partWrapper) {
+			for _, pw := range parts {
+				if c.shortDue(pw, now) {
+					jobs++
 					size += pw.p.size
-					seen[pw] = true
 				}
 			}
 		}
-		if len(work) > 0 {
+		if len(scratch) == 0 {
+			countExpiry(pt.smallParts)
+			countExpiry(pt.bigParts)
+		}
+		for all := scratch; len(all) > 0; {
+			group, stage := c.nextGroup(all, now)
+			if stage > 0 {
+				jobs++
+				for _, pw := range group {
+					size += pw.p.size
+				}
+			} else {
+				countExpiry(group)
+			}
+			all = all[len(group):]
+		}
+		if jobs > before {
 			months++
 		}
 		pt.partsLock.Unlock()
@@ -350,6 +377,16 @@ func (pt *partition) localStep(stop <-chan struct{}, shortOnly bool, c *localCon
 		}
 	} else {
 		localDone.Inc()
+	}
+	return true
+}
+
+// Disk merges still resolve each deadline to persist the next expiry.
+func (c *localConfig) recentParts(bsrs []*blockStreamReader, now int64) bool {
+	for _, bsr := range bsrs {
+		if bsr.ph.MinTimestamp < now-c.minTTL {
+			return false
+		}
 	}
 	return true
 }
