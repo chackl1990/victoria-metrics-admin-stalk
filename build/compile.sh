@@ -44,6 +44,16 @@ mkdir src
 tar xzf source.tgz -C src --strip-components=1
 cd src
 export CGO_ENABLED=0
+# The older multi-stage Dockerfile copies only the compiler scripts.
+# Its next stage needs an unmodified binary from the same source archive.
+if [ ! -f "$root/build/export.sh" ]; then
+  stage=upstream-compile
+  echo "[INFO] stage=$stage building unmodified VictoriaMetrics $version"
+  go build -mod=vendor -buildvcs=false -trimpath -ldflags="-s -w" \
+    -o "$out/upstream" ./app/victoria-metrics
+  "$out/upstream" -version
+  mkdir -p "$out/data" "$out/tmp"
+fi
 stage=integration
 sh "$root/build/integrate.sh" "$version"
 stage=extension-copy
