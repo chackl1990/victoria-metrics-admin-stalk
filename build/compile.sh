@@ -66,7 +66,7 @@ fi
 go version
 stage=compile
 go build -mod=vendor -buildvcs=false -trimpath \
-  -ldflags="-s -w -X github.com/VictoriaMetrics/VictoriaMetrics/lib/buildinfo.Version=vm-local-$version-r7" \
+  -ldflags="-s -w -X github.com/VictoriaMetrics/VictoriaMetrics/lib/buildinfo.Version=vm-local-$version-r7.1" \
   -o "$out/victoria-metrics" ./app/victoria-metrics
 "$out/victoria-metrics" -version
 mkdir -p "$out/licenses"

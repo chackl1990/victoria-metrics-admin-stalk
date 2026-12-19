@@ -37,16 +37,16 @@ type pollOptions struct {
 	Cache    bool  `yaml:"use_cache_on_error"`
 }
 type localConfig struct {
-	changed              chan struct{}
-	remote, Rules        []remoteRule `yaml:"-"`
-	localIndex, apiIndex *selectorIndex
-	minTTL               int64
-	expiryKey            string
-	Version              int
-	Downsampling         samplingOptions
-	Maintenance          maintenance
-	API                  pollOptions
-	tiers                [2]DownsamplingPeriod
+	changed                   chan struct{}
+	remote, Rules             []remoteRule `yaml:"-"`
+	localIndex, apiIndex      *selectorIndex
+	minTTL                    int64
+	expiryKey, priorExpiryKey string
+	Version                   int
+	Downsampling              samplingOptions
+	Maintenance               maintenance
+	API                       pollOptions
+	tiers                     [2]DownsamplingPeriod
 }
 
 var admin *localConfig

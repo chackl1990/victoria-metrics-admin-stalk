@@ -31,6 +31,7 @@ type localJob struct {
 	timer            *time.Timer
 	nameBuf          []byte
 	mn               MetricName
+	deleted          uint64
 	preserveCentered bool
 	preserve         int
 	c                *localConfig
@@ -46,14 +47,16 @@ type localJob struct {
 }
 
 func (j *localJob) pace(b *Block, w *blockStreamWriter, stop <-chan struct{}) error {
+	return j.charge(uint64(b.bh.TimestampsBlockSize+b.bh.ValuesBlockSize)+64, w.timestampsBlockOffset+w.valuesBlockOffset+w.indexBlockOffset, stop)
+}
+func (j *localJob) charge(read, n uint64, stop <-chan struct{}) error {
 	if j.err != nil {
 		return j.err
 	}
-	if localYield.Load() > 0 {
+	if localYield.Load() > 0 || needStop(stop) {
 		return errForciblyStopped
 	}
-	j.read += uint64(b.bh.TimestampsBlockSize+b.bh.ValuesBlockSize) + 64
-	n := w.timestampsBlockOffset + w.valuesBlockOffset + w.indexBlockOffset
+	j.read += read
 	elapsed := time.Since(j.start)
 	if elapsed < 2*time.Millisecond && j.read < 64<<10 && n-j.written < 64<<10 {
 		return nil
@@ -96,6 +99,9 @@ func (j *localJob) method(id uint64, t int64) (string, error) {
 	j.nameBuf = data
 	if err := j.mn.Unmarshal(data); err != nil {
 		return "", err
+	}
+	if j.stage == 0 {
+		return "", nil
 	}
 	return j.c.method(&j.mn), nil
 }
@@ -232,7 +238,9 @@ func (c *localConfig) shortDue(pw *partWrapper, now int64) bool {
 	}
 	h := &pw.p.ph
 	due := h.LocalNextExpiry
-	if !h.LocalChecked || h.LocalPolicy != c.expiryKey {
+	if check := pw.localCheck; check != nil && check.Policy == c.expiryKey {
+		due = check.Next
+	} else if !h.LocalChecked || (h.LocalPolicy != c.expiryKey && h.LocalPolicy != c.priorExpiryKey) {
 		expiry := h.MinTimestamp + c.minTTL
 		if due == 0 || due > expiry {
 			due = expiry
@@ -391,13 +399,30 @@ func (pt *partition) localStep(stop <-chan struct{}, shortOnly bool, c *localCon
 		j.preserve = pws[0].p.ph.LocalStage
 		j.preserveCentered = pws[0].p.ph.LocalCentered
 	}
-	err := pt.mergeLocal(pws, stop, true, false, nil, j)
+	var err error
+	if stage == 0 {
+		var rewrite bool
+		rewrite, err = j.checkExpiry(pws[0], stop)
+		if err != nil || !rewrite {
+			pt.releasePartsToMerge(pws)
+			if err == nil {
+				localSkipped.Inc()
+				localDone.Inc()
+				logger.Infof("local maintenance partition=%s stage=0 skipped rewrite: no expired samples", pt.name)
+				return true
+			}
+		}
+	}
+	if err == nil {
+		err = pt.mergeLocal(pws, stop, true, false, nil, j)
+	}
 	if err != nil {
 		if !needStop(stop) && localYield.Load() == 0 {
 			localFailures.Inc()
 			logger.Warnf("local maintenance deferred on %s: %s", pt.name, err)
 		}
 	} else {
+		localDeleted.AddInt64(int64(j.deleted))
 		localDone.Inc()
 	}
 	return true

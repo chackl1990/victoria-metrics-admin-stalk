@@ -69,13 +69,24 @@ A changed, valid response is stored in `/data/adminstalk/downsampling-cache.json
 | vm_local_downsampling_config_reload_total | Accepted refreshes including unchanged and fallback refreshes |
 | vm_local_downsampling_config_errors_total | Failed configuration reloads |
 | vm_local_maintenance_active | 1 during a background job, otherwise 0 |
-| vm_local_maintenance_jobs_total | Completed jobs since process start |
+| vm_local_maintenance_jobs_total | Completed jobs since process start, including successful checks that avoided a rewrite |
+| vm_local_maintenance_skipped_jobs_total | Stage 0 checks that found nothing to remove and left the part files unchanged |
+| vm_local_maintenance_deleted_rows_total | Samples physically removed by successful maintenance merges for expiry or previously deleted series. Excludes downsampling reductions and manual range deletion |
+| vm_local_maintenance_index_bytes_total | Compressed block index bytes examined by retention prechecks, included in maintenance input bytes |
 | vm_local_maintenance_errors_total | Background failures since process start |
 | vm_local_maintenance_input_bytes_total | Input bytes processed by maintenance |
-| vm_local_maintenance_output_bytes_total | Output bytes written by maintenance |
+| vm_local_maintenance_output_bytes_total | Compressed output from maintenance merges. Excludes check metadata, filesystem overhead and ordinary VM writes |
 | vm_local_maintenance_pending_jobs | Eligible disk jobs at the last worker scan |
 | vm_local_maintenance_pending_bytes | Estimated compressed input bytes for those jobs |
 | vm_local_maintenance_pending_partitions | Months with eligible work |
 | vm_local_maintenance_progress_percent | Integer 100 × completed jobs since startup / (completed + pending). Empty queue shows 100. |
 
 The worker refreshes estimates between jobs. Active jobs count until the next scan. Progress can decrease with new work and is neither a byte percentage nor an ETA. Application metrics are separate from the host-side update report in `.vm-update/status.json`.
+
+## Retention and disk writes
+
+Stage 0 reserves one immutable disk part and checks its compressed block index and metric names first. The first expired sample or deleted series triggers the normal merge. Otherwise the worker leaves the data, timestamps, index and original metadata files in place. It saves the policy fingerprint and earliest next expiry in a small `local-retention.json` file beside them. A zero next expiry means the part contains no samples with a shorter local retention deadline. An invalid hint is ignored. The next eligible check can rebuild it.
+
+The fingerprint includes selectors and retention durations up to the final retention rule, in API-first order. Earlier selectors can prevent a later expiry rule from matching. Changing only aggregation methods does not invalidate the check. Existing R7 metadata also remains valid when its original rule fingerprint matches.
+
+A skipped job counts as completed. After restart the counters start at zero and the worker uses the persisted results. To observe avoided rewrites, compare changes in `vm_local_maintenance_skipped_jobs_total`, `vm_local_maintenance_deleted_rows_total` and `vm_local_maintenance_output_bytes_total`. Metadata persistence, normal VictoriaMetrics merges, ingestion and stages 1 and 2 can still write to disk. Stage 1 and stage 2 perform downsampling independently of expiry.

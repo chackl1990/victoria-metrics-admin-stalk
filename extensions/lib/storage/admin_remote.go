@@ -220,7 +220,10 @@ func (c *localConfig) attach(doc *remoteDoc) {
 		c.apiIndex = newSelectorIndex(len(doc.Rules), func(i int) *retentionFilter { return &doc.Rules[i].compiled })
 	}
 	c.minTTL = 0
+	// Keep earlier selectors because they can mask a later TTL under
+	// first-match semantics. Selectors after the last TTL cannot change expiry.
 	var key strings.Builder
+	prefix := 0
 	for _, rules := range [][]remoteRule{c.remote, c.Rules} {
 		for i := range rules {
 			r := &rules[i]
@@ -228,9 +231,14 @@ func (c *localConfig) attach(doc *remoteDoc) {
 				c.minTTL = r.ttl
 			}
 			fmt.Fprintf(&key, "%q:%d;", r.Match, r.ttl)
+			if r.ttl > 0 {
+				prefix = key.Len()
+			}
 		}
 	}
-	c.expiryKey = hashText(key.String())[:16]
+	// Accept existing R7 checks when the complete prior rule set matches.
+	c.priorExpiryKey = hashText(key.String())[:16]
+	c.expiryKey = "ttl1-" + hashText(key.String()[:prefix])[:32]
 }
 func (m *policyManager) fetch(ctx context.Context, timeout int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.endpoint, nil)
