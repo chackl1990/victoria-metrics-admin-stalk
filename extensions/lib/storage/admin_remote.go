@@ -42,7 +42,8 @@ type cacheEntry struct {
 type policyManager struct {
 	mu                    sync.Mutex
 	path, endpoint, cache string
-	interval              time.Duration
+	lastOK                time.Time
+	guard                 atomic.Pointer[func(func())]
 	previous              *remoteDoc
 	local                 *localConfig
 	yamlHash, wireHash    [32]byte
@@ -67,14 +68,6 @@ func currentLocal() *localConfig { return live.Load() }
 func hashText(s string) string   { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
 func (m *policyManager) configure(path string) error {
 	m.path = path
-	m.interval = 15 * time.Minute
-	if s := os.Getenv("VM_RULES_INTERVAL"); s != "" {
-		d, e := time.ParseDuration(s)
-		if e != nil || d < time.Minute || d > 24*time.Hour {
-			return fmt.Errorf("VM_RULES_INTERVAL must be between 1m and 24h")
-		}
-		m.interval = d
-	}
 	m.endpoint = os.Getenv("VM_RULES_URL")
 	if m.endpoint != "" {
 		u, e := url.Parse(m.endpoint)
@@ -135,6 +128,9 @@ func parseRemote(data []byte) (*remoteDoc, error) {
 	if err := d.Decode(&doc); err != nil {
 		return nil, err
 	}
+	return validateDoc(&doc)
+}
+func validateDoc(doc *remoteDoc) (*remoteDoc, error) {
 	if doc.Version != 1 || doc.Rules == nil || len(doc.Rules) > 4096 {
 		return nil, fmt.Errorf("expected version 1 and rules array with at most 4096 entries")
 	}
@@ -158,7 +154,7 @@ func parseRemote(data []byte) (*remoteDoc, error) {
 			}
 		}
 	}
-	return &doc, nil
+	return doc, nil
 }
 
 func (c *localConfig) remoteMatch(mn *MetricName) *remoteRule {
@@ -187,17 +183,34 @@ func (c *localConfig) remoteMatch(mn *MetricName) *remoteRule {
 	}
 	return hit
 }
-func (c *localConfig) ttl(mn *MetricName) int64 {
-	if r := c.remoteMatch(mn); r != nil {
-		return r.ttl
+func (c *localConfig) match(mn *MetricName) *remoteRule {
+	if hit := c.remoteMatch(mn); hit != nil {
+		return hit
 	}
-	var ttl int64
-	for _, f := range c.short {
-		if (ttl == 0 || f.retentionMs < ttl) && f.matchMetricName(mn) {
-			ttl = f.retentionMs
+	if idx := c.localIndex; idx != nil {
+		if list := idx.candidates(mn.MetricGroup); list != nil {
+			for _, i := range list {
+				if c.Rules[i].compiled.matchMetricName(mn) {
+					return &c.Rules[i]
+				}
+			}
+			return nil
 		}
 	}
-	return ttl
+	for i := range c.Rules {
+		if c.Rules[i].compiled.matchMetricName(mn) {
+			return &c.Rules[i]
+		}
+	}
+	return nil
+}
+func (c *localConfig) ttl(mn *MetricName) int64 {
+	if c.minTTL > 0 {
+		if r := c.match(mn); r != nil {
+			return r.ttl
+		}
+	}
+	return 0
 }
 func (c *localConfig) attach(doc *remoteDoc) {
 	c.remote = nil
@@ -207,44 +220,25 @@ func (c *localConfig) attach(doc *remoteDoc) {
 		c.apiIndex = newSelectorIndex(len(doc.Rules), func(i int) *retentionFilter { return &doc.Rules[i].compiled })
 	}
 	c.minTTL = 0
-	for _, f := range c.short {
-		if c.minTTL == 0 || f.retentionMs < c.minTTL {
-			c.minTTL = f.retentionMs
-		}
-	}
-	hasTTL := false
 	var key strings.Builder
-	for _, f := range c.Expire {
-		fmt.Fprintf(&key, "%q;", f)
-	}
-	for i := range c.remote {
-		r := &c.remote[i]
-		if r.ttl > 0 {
-			hasTTL = true
+	for _, rules := range [][]remoteRule{c.remote, c.Rules} {
+		for i := range rules {
+			r := &rules[i]
+			if r.ttl > 0 && (c.minTTL == 0 || r.ttl < c.minTTL) {
+				c.minTTL = r.ttl
+			}
+			fmt.Fprintf(&key, "%q:%d;", r.Match, r.ttl)
 		}
-		if r.ttl > 0 && (c.minTTL == 0 || r.ttl < c.minTTL) {
-			c.minTTL = r.ttl
-		}
-		// A selector without a TTL can affect conflict resolution.
-		fmt.Fprintf(&key, "%q:%d;", r.Match, r.ttl)
-	}
-	if !hasTTL && len(c.Expire) == 1 && c.Expire[0] == `{__name__=~"conntrack.*|device_nf_conntrack(_.*)?|monitor_ruby_gc_.*"}:7d` {
-		c.expiryKey = ""
-		return
-	}
-	if !hasTTL {
-		key.Reset()
-		fmt.Fprintf(&key, "%q", c.Expire)
 	}
 	c.expiryKey = hashText(key.String())[:16]
 }
-func (m *policyManager) fetch(ctx context.Context) ([]byte, error) {
+func (m *policyManager) fetch(ctx context.Context, timeout int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("cannot build API request")
 	}
 	req.Header.Set("Accept", "application/json")
-	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := http.Client{Timeout: time.Duration(timeout) * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)
 	if err != nil {
 		if ue, ok := err.(*url.Error); ok {
@@ -274,6 +268,7 @@ func (m *policyManager) restore() {
 		return
 	}
 	m.previous = doc
+	m.lastOK = time.Unix(v.Timestamp, 0)
 	m.cacheInfo, _ = os.Stat(m.cache)
 	lastSuccess.Set(uint64(v.Timestamp))
 }
@@ -337,12 +332,6 @@ func sameRemote(a, b *remoteDoc) bool {
 	return true
 }
 
-func (m *policyManager) seed(data []byte, c *localConfig) {
-	m.yamlHash = sha256.Sum256(data)
-	m.local = c
-	m.applied = nil
-}
-
 // A successful poll refreshes the live timestamp. Write only on change or
 // when another process has removed or modified the persisted document.
 func (m *policyManager) cacheIntact() bool {
@@ -353,7 +342,7 @@ func (m *policyManager) cacheIntact() bool {
 	return err == nil && os.SameFile(info, m.cacheInfo) && info.Size() == m.cacheInfo.Size() && info.ModTime().Equal(m.cacheInfo.ModTime())
 }
 
-func (m *policyManager) reload(ctx context.Context, publish func(func())) (result ReloadResult, err error) {
+func (m *policyManager) reload(ctx context.Context, publish func(func()), job bool) (result ReloadResult, err error) {
 	if !m.mu.TryLock() {
 		return result, fmt.Errorf("reload already running")
 	}
@@ -367,71 +356,72 @@ func (m *policyManager) reload(ctx context.Context, publish func(func())) (resul
 	if m.path == "" {
 		return result, fmt.Errorf("local downsampling config not enabled")
 	}
-	data, e := os.ReadFile(m.path)
+	c, yamlHash, e := readPolicy(m.path, m.local, m.yamlHash)
 	if e != nil {
 		return result, e
 	}
-	yamlHash := sha256.Sum256(data)
-	localChanged := m.local == nil || yamlHash != m.yamlHash
-	c := m.local
-	if localChanged {
-		c, e = parseLocal(data)
-		if e != nil {
-			return result, e
-		}
-	}
+	localChanged := c != m.local
 	result.Source = "yaml"
+	var active *remoteDoc
 	if m.endpoint != "" {
-		body, fetchErr := m.fetch(ctx)
-		next := m.previous
-		var wireHash [32]byte
-		if fetchErr == nil {
-			wireHash = sha256.Sum256(body)
-			if next == nil || wireHash != m.wireHash {
-				next, fetchErr = parseRemote(body)
-				if fetchErr == nil && m.previous != nil {
-					// Key order and whitespace may vary across polls.
-					if sameRemote(m.previous, next) {
-						next = m.previous
+		if job && (!c.API.Before || time.Since(m.lastOK) < 30*time.Second && apiUp.Get() == 1 && (c.API.Age == 0 || time.Now().Unix()-m.lastOK.Unix() <= c.API.Age)) {
+			active = m.applied
+		} else {
+			body, fetchErr := m.fetch(ctx, c.API.Timeout)
+			next := m.previous
+			var wireHash [32]byte
+			if fetchErr == nil {
+				wireHash = sha256.Sum256(body)
+				if next == nil || wireHash != m.wireHash {
+					next, fetchErr = parseRemote(body)
+					if fetchErr == nil && m.previous != nil {
+						// Key order and whitespace may vary across polls.
+						if sameRemote(m.previous, next) {
+							next = m.previous
+						}
 					}
 				}
 			}
-		}
-		if fetchErr == nil {
-			if next != m.previous || !m.cacheIntact() {
-				if e = m.save(next); e != nil {
-					return result, fmt.Errorf("persist monitoring rules: %w", e)
+			if fetchErr == nil {
+				if c.API.Persist && (next != m.previous || !m.cacheIntact() || c.API.Age > 0) {
+					if e = m.save(next); e != nil {
+						return result, fmt.Errorf("persist monitoring rules: %w", e)
+					}
+					m.cacheInfo, _ = os.Stat(m.cache)
 				}
-				m.cacheInfo, _ = os.Stat(m.cache)
+				m.previous = next
+				m.lastOK = time.Now()
+				active = next
+				m.wireHash = wireHash
+				apiUp.Set(1)
+				lastSuccess.Set(uint64(time.Now().Unix()))
+				result.Source = "api"
+				cacheActive.Set(0)
+			} else {
+				apiErrors.Inc()
+				apiUp.Set(0)
+				result.Degraded = true
+				cacheActive.Set(0)
+				if c.API.Cache && m.previous != nil && (c.API.Age == 0 || time.Now().Unix()-m.lastOK.Unix() <= c.API.Age) {
+					active = m.previous
+					result.Source = "cache"
+					cacheActive.Set(1)
+				}
+				logger.Warnf("downsampling API unavailable or invalid: %s; using %s", fetchErr, result.Source)
 			}
-			m.previous = next
-			m.wireHash = wireHash
-			apiUp.Set(1)
-			lastSuccess.Set(uint64(time.Now().Unix()))
-			result.Source = "api"
-			cacheActive.Set(0)
-		} else {
-			apiErrors.Inc()
-			apiUp.Set(0)
-			result.Degraded = true
-			if m.previous != nil {
-				result.Source = "cache"
-				cacheActive.Set(1)
-			}
-			logger.Warnf("downsampling API unavailable or invalid: %s; using %s", fetchErr, result.Source)
 		}
 	}
-	if m.previous != nil {
-		result.Rules = len(m.previous.Rules)
+	if active != nil {
+		result.Rules = len(active.Rules)
 	}
-	if localChanged || m.previous != m.applied {
+	if localChanged || active != m.applied {
 		if !localChanged {
 			// Share immutable compiled YAML selectors, but never mutate a live policy.
 			next := *c
 			next.changed = make(chan struct{})
 			c = &next
 		}
-		c.attach(m.previous)
+		c.attach(active)
 		publish(func() {
 			if prev := live.Swap(c); prev != nil && prev.changed != nil {
 				close(prev.changed)
@@ -439,7 +429,7 @@ func (m *policyManager) reload(ctx context.Context, publish func(func())) (resul
 		})
 		m.local = c
 		m.yamlHash = yamlHash
-		m.applied = m.previous
+		m.applied = active
 		result.Changed = true
 		activeRules.Set(uint64(len(c.Rules) + len(c.remote)))
 		logger.Infof("downsampling active: source=%s api_rules=%d yaml_rules=%d", result.Source, result.Rules, len(c.Rules))
@@ -452,10 +442,10 @@ func startLocalPolicy(root string) {
 		return
 	}
 	manager.cache = filepath.Join(root, "adminstalk", "downsampling-cache.json")
-	if manager.endpoint != "" {
+	if manager.endpoint != "" && manager.local.API.Persist {
 		manager.restore()
 	}
-	res, err := manager.reload(context.Background(), func(f func()) { f() })
+	res, err := manager.reload(context.Background(), func(f func()) { f() }, false)
 	if err != nil {
 		logger.Fatalf("cannot initialize downsampling: %s", err)
 	}
@@ -465,26 +455,41 @@ func startLocalPolicy(root string) {
 	}
 }
 func ReloadLocal(ctx context.Context, guard func(func())) (ReloadResult, error) {
-	return manager.reload(ctx, guard)
+	return manager.reload(ctx, guard, false)
 }
 func PollLocal(guard func(func())) func() {
 	if admin == nil {
 		return func() {}
 	}
+	manager.guard.Store(&guard)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		t := time.NewTicker(manager.interval)
-		defer t.Stop()
 		for {
+			c := currentLocal()
+			timer := time.NewTimer(time.Duration(c.API.Interval) * time.Second)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-t.C:
-				_, _ = manager.reload(ctx, guard)
+			case <-c.changed:
+				timer.Stop()
+			case <-timer.C:
+				_, _ = manager.reload(ctx, guard, false)
 			}
 		}
 	}()
 	return func() { cancel(); <-done }
+}
+
+// Called before taking any partition references or merge locks.
+func refreshForJob() bool {
+	guard := manager.guard.Load()
+	if guard == nil {
+		return false
+	}
+	_, err := manager.reload(context.Background(), *guard, true)
+	c := currentLocal()
+	return err == nil && c.active() && c.Maintenance.Enabled
 }

@@ -4,6 +4,12 @@ AdminStalk builds a single-node VictoriaMetrics Community server from source. It
 
 **Keep a separate, restorable backup.** Aggregation replaces original samples. Retention and deletion remove data permanently. Changing a rule or switching images cannot reconstruct discarded values. Use only one writer per data directory.
 
+## Switching an existing Compose installation
+
+Back up your Compose files, Dockerfile, environment, config directory and database before replacing project files. Use the complete release in the existing project directory. Keep the existing Compose project name, custom port bindings, mount paths and environment. Review local overrides. Use `compose.yaml` and its matching Dockerfile, builder, config initializer, extensions and host wrapper together. Move obsolete Compose definitions outside the project. Avoid starting a second database on the same path.
+
+The former combined policy file stays untouched and is not imported. Keep it for rollback. Configure the API or write optional local rules explicitly. Check that the resolved data directory is the current one and run `./update.sh` without stopping the existing service first. The host wrapper prepares and verifies the candidate before switching. The disposable builder is the only supported build path.
+
 ## Start the server
 
 Use a local Linux Docker Engine with BuildKit, Docker Compose v2 with `--wait` support, Git, sha256sum and a POSIX shell. The project filesystem must allow executable mounts, hard links and symlinks. The build downloads a Go image and Community source archives. No host Go installation is required.
@@ -16,7 +22,7 @@ mkdir -p ./victoria-metrics-data
 sh config/init.sh
 ```
 
-Before starting, review [.env.example](.env.example), [compose.yaml](compose.yaml) and the local policy in `config/downsampling.yml`. For an existing installation, set `VM_DATA` to the actual directory containing `data`, `indexdb` and `metadata`. Compose requires the directory to exist. An empty directory starts an empty database.
+Before starting, review [.env.example](.env.example), [compose.yaml](compose.yaml) and `config/settings.yml` and your rule source. For an existing installation, set `VM_DATA` to the actual directory containing `data`, `indexdb` and `metadata`. Compose requires the directory to exist. An empty directory starts an empty database.
 
 The database runs as **UID/GID 0:0** and publishes ports on **all IPv4 interfaces**. Set `VM_BIND=127.0.0.1` for host-only access. Restrict ingestion and administrative endpoints to trusted callers. The supplied configuration has no authentication.
 
@@ -43,46 +49,41 @@ Open [VMUI](http://127.0.0.1:8428/vmui/) on the Docker host. Commands below assu
 | `GO_IMAGE` | `golang:1.27-bookworm` | Builder image |
 | `VM_BUILD_CPUS` | `2` | Positive integer CPU limit for compilation only |
 | `VM_RULES_URL` | empty | Internal HTTP or HTTPS endpoint. Empty selects local YAML only. |
-| `VM_RULES_INTERVAL` | `15m` | Configuration refresh interval from `1m` to `24h` |
 
 Compose sets a 16 GB memory limit, a 12 GB reservation, automatic restart and a five-minute stop grace period. The visibility interval is 500 ms and the query latency offset is zero. The five-minute in-memory flush interval reduces write frequency. Memory pressure and shutdown can trigger earlier writes. A crash can lose buffered samples even on a UPS.
 
+## Settings and rule sources
+
+Only [settings.example.yml](config/settings.example.yml) is copied automatically, to `config/settings.yml`. This file has schema version 6. The optional [rules.example.yml](config/rules.example.yml) has schema version 1 and uses the same fields as the monitoring JSON. Create `config/rules.yml` only if you want local rules. The example is inactive. Keep both live files out of Git.
+
+Set `VM_RULES_URL` in `.env` for API-only operation. If neither source provides rules, VictoriaMetrics accepts reads and writes and keeps the global five-year retention. It skips local downsampling and rule-based expiry. The last-value fallback applies only with at least one active rule in either source. An empty API array replaces the persisted document and falls back to local rules. To keep conntrack and Ruby GC samples raw and expire them after seven days, include both selectors in the active source. See [the JSON example](docs/rules.example.json).
+
 ## Downsampling and retention
 
-Both `./update.sh` and a subsequent `docker compose up` create `config/downsampling.yml` from the example when the file is absent. Run `sh config/init.sh` before first startup to customize it in advance. A regular file is never overwritten, even if it is empty or invalid. Keep an independent backup of your local policy. Git ignores it and the image excludes it.
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `downsampling.enabled` | true | Apply query and storage downsampling. Rule retention is independent. |
+| `periods` | 30d:1m, 400d:5m | Keep the first 30 days raw. Use minutes until 400 days, then five minutes. Intervals must divide a UTC day with an odd integer width ratio. |
+| `fallback` | last | Keep the last signed measurement and its actual timestamp. |
+| `avg_alignment` | center | Use the midpoint timestamp of a completed window. |
+| `require_rules` | true | Suspend local processing when both rule sets are empty. |
+| `maintenance.enabled` | true | Run the background worker. Turning it off leaves query processing and normal merges active. |
+| `api.refresh_before_job` | true | Check settings and rules before work. Skip GET after a successful poll less than 30 seconds ago. |
+| `refresh_interval_seconds` | 900 | Periodic refresh of both local files and the API, from 60 to 86400 seconds. |
+| `timeout_seconds` | 10 | HTTP deadline from 1 to 60 seconds. |
+| `persistent_cache` | true | Save and restore valid API documents for this URL. |
+| `cache_max_age_seconds` | 0 | No age limit on the fallback document. A positive value limits reuse following an unsuccessful refresh. |
+| `use_cache_on_error` | true | Fall back to the last accepted document during an outage. |
 
-The wrapper initializes the file on the host. Direct Compose startup uses a one-shot BusyBox container with write access to `./config` and no network. The database mounts the directory read-only. When Compose creates the file as root, edit it with appropriate permissions. Restarting an existing container does not rerun initialization.
+The supported values for fallback, alignment and the rule requirement are fixed in schema 6. The worker uses one goroutine. Its read and write settings are soft limits in MiB/s. Work percent controls the active fraction of elapsed time. Free percent reserves disk space.
 
-[config/downsampling.example.yml](config/downsampling.example.yml) is a separate, annotated template with real Prometheus metric names and labels. Copy individual rules into the active file to preserve site-specific selectors. Exposing `/metrics` does not automatically ingest those series.
+For `avg`, 12:05 UTC covers [12:02:30, 12:07:30). A minute centered at 12:05 covers [12:04:30, 12:05:30). The second tier averages the available minute means equally, even on direct ingestion of older samples. Missing minutes have no weight. Empty windows produce no sample. Nonfinite values split aggregation. For `last`, the original left-aligned windows and last real timestamps remain in use.
 
-| Series or age | Stored resolution |
-| --- | --- |
-| Conntrack and Ruby GC selectors in the policy | Original samples for seven days, then expiry |
-| Other series under 30 days | Original samples |
-| From 30 days until 400 days | One value per observed minute |
-| From 400 days until global expiry | One value per observed five-minute interval |
-
-Global retention is `--retentionPeriod=5y` in Compose. YAML schema 5 requires two ascending age tiers, a nonempty `expire_without_sampling` list, maintenance limits and `fallback: last`. Each local short retention must be shorter than the first age threshold. The shortest matching local expiry wins.
-
-```yaml
-rules:
-  - name: resident-memory
-    match: 'process_resident_memory_bytes'
-    primary: avg
-  - name: influx-writes
-    match: 'vm_http_requests_total{path="/influx/write",protocol="influx"}'
-    primary: last
-```
-
-- **avg** computes the arithmetic mean of observed values. Use it for gauges such as memory, power and CPU load. Five-minute averages give equal weight to observed minute values. Missing minutes contribute nothing.
-- **last** preserves the final observed value and its sign. Use it for cumulative energy, byte counters, states, histogram buckets and unknown sensors. Resets inside a bucket can disappear.
-- Buckets align to UTC and retain the final actual timestamp. Rules select individual series. They never combine different label sets. Put specific rules first. Unmatched series use `last`.
-
-A single background worker processes eligible groups of parts, including existing history. It prioritizes short retention. The default targets are 8 MiB/s read, 2 MiB/s write, 15% active time and a 15% free disk reserve. A group can span an entire month. Normal merges and ingestion also use disk and CPU. Queries can reflect the policy before physical compaction completes.
+Windows spanning month boundaries keep their inputs in the original partitions. Normal merged queries read both sides, calculate a single centered average and trim to the requested range. Native and block streaming exports contain physical samples, including those boundary inputs. No historical conversion is scheduled. Existing parts marked as previously aggregated keep their original timestamps at the same resolution. Only retained values are available for the next tier. Old timestamps cannot be recovered if upstream merges removed part metadata.
 
 ### Maintenance schedule
 
-The worker checks for short retention and downsampling work at startup. The following settings belong in the existing `maintenance` section of `config/downsampling.yml`.
+The worker checks for rule retention and downsampling work at startup. The following settings belong in the existing `maintenance` section of `config/settings.yml`.
 
 ```yaml
 maintenance:
@@ -109,11 +110,10 @@ The worker scans part headers and sorts only partitions that might advance to an
 
 The server reads the local YAML first and optionally fetches a complete JSON document by unauthenticated GET at startup and on each refresh. See the [API contract](docs/monitoring-api.md) and [JSON response](docs/rules.example.json).
 
-**The first matching API rule wins over the entire local rule**, including retention. Put seven-day exceptions before broader API selectors. If no API selector matches, local rules apply. An empty JSON rules array deliberately clears remote rules. On download or validation failure the server keeps the last valid document for that URL indefinitely, including across restarts. Without a cached document it uses YAML alone.
+**The first matching API rule wins over the entire local rule**, including retention. Put seven-day exceptions before broader API selectors. If no API selector matches, local rules apply. An empty JSON rules array deliberately clears remote rules. By default, on download or validation failure the server keeps the last valid document for that URL indefinitely, including across restarts. Without a cached document it uses YAML alone.
 
 ```dotenv
 VM_RULES_URL=http://monitoring:8080/api/v1/downsampling
-VM_RULES_INTERVAL=15m
 ```
 
 The server compares file and response contents on each refresh. Unchanged YAML and JSON reuse the compiled rules. The server still contacts the monitoring endpoint at each interval and avoids rewriting an intact cache for unchanged rules.

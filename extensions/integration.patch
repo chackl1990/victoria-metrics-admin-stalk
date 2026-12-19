@@ -74,7 +74,7 @@ index cdb84ba..dbe5682 100644
  		actualStartTime := time.Now()
  		defer func() {
 diff --git a/app/vmselect/netstorage/netstorage.go b/app/vmselect/netstorage/netstorage.go
-index 5c15686..912466a 100644
+index 5c15686..f32f8e1 100644
 --- a/app/vmselect/netstorage/netstorage.go
 +++ b/app/vmselect/netstorage/netstorage.go
 @@ -1,3 +1,4 @@
@@ -82,15 +82,30 @@ index 5c15686..912466a 100644
  package netstorage
  
  import (
-@@ -453,6 +454,7 @@ func (pts *packedTimeseries) Unpack(ctx context.Context, dst *Result, tbf *tmpBl
+@@ -445,7 +446,13 @@ func (pts *packedTimeseries) Unpack(ctx context.Context, dst *Result, tbf *tmpBl
+ 	}
+ 	sbh := getSortBlocksHeap()
+ 	var err error
+-	sbh.sbs, err = pts.unpackTo(ctx, sbh.sbs[:0], tbf, tr)
++	var legacy []storage.PriorWindow
++	if storage.LocalHistory(tr) {
++		for i := range pts.brs {
++			legacy = pts.brs[i].partRef.AppendPriorWindow(legacy)
++		}
++	}
++	sbh.sbs, err = pts.unpackTo(ctx, sbh.sbs[:0], tbf, storage.LocalReadRange(tr))
+ 	pts.brs = pts.brs[:0]
+ 	if err != nil {
+ 		putSortBlocksHeap(sbh)
+@@ -453,6 +460,7 @@ func (pts *packedTimeseries) Unpack(ctx context.Context, dst *Result, tbf *tmpBl
  	}
  	dedupInterval := storage.GetDedupInterval()
  	mergeSortBlocks(dst, sbh, dedupInterval)
-+	dst.Timestamps, dst.Values = storage.LocalQuery(&dst.MetricName, dst.Timestamps, dst.Values)
++	dst.Timestamps, dst.Values = storage.LocalResult(&dst.MetricName, dst.Timestamps, dst.Values, tr, legacy)
  	putSortBlocksHeap(sbh)
  	return nil
  }
-@@ -637,7 +639,7 @@ func mergeSortBlocks(dst *Result, sbh *sortBlocksHeap, dedupInterval int64) {
+@@ -637,7 +645,7 @@ func mergeSortBlocks(dst *Result, sbh *sortBlocksHeap, dedupInterval int64) {
  			putSortBlock(top)
  		}
  	}
@@ -99,7 +114,7 @@ index 5c15686..912466a 100644
  	dedupSamples += len(dst.Timestamps) - len(timestamps)
  	dedupsDuringSelect.Add(dedupSamples)
  	dst.Timestamps = timestamps
-@@ -995,7 +997,11 @@ func ExportBlocks(ctx context.Context, qt *querytracer.Tracer, sq *storage.Searc
+@@ -995,7 +1003,11 @@ func ExportBlocks(ctx context.Context, qt *querytracer.Tracer, sq *storage.Searc
  	for workerID := range gomaxprocs {
  		wg.Go(func() {
  			for xw := range workCh {
@@ -112,6 +127,29 @@ index 5c15686..912466a 100644
  					errGlobalLock.Lock()
  					if errGlobal == nil {
  						errGlobal = err
+@@ -1094,6 +1106,13 @@ func ProcessSearchQuery(ctx context.Context, qt *querytracer.Tracer, sq *storage
+ 		return nil, fmt.Errorf("context error before starting the query processing: %w", searchutil.AnnotateContextError(ctx))
+ 	}
+ 
++	originalRange := sq.GetTimeRange()
++	if expanded := storage.LocalReadRange(originalRange); expanded != originalRange {
++		copyQuery := *sq
++		copyQuery.MinTimestamp = expanded.MinTimestamp
++		copyQuery.MaxTimestamp = expanded.MaxTimestamp
++		sq = &copyQuery
++	}
+ 	sr, maxSeriesCount, err := vmstorage.GetSearch(ctx, qt, sq)
+ 	if err != nil {
+ 		return nil, err
+@@ -1229,7 +1248,7 @@ func ProcessSearchQuery(ctx context.Context, qt *querytracer.Tracer, sq *storage
+ 	qt.Printf("fetch unique series=%d, blocks=%d, samples=%d, bytes=%d", len(m), blocksRead, samples, tbf.Len())
+ 
+ 	var rss Results
+-	rss.tr = sq.GetTimeRange()
++	rss.tr = originalRange
+ 	pts := make([]packedTimeseries, len(orderedMetricNames))
+ 	for i, metricName := range orderedMetricNames {
+ 		pts[i] = packedTimeseries{
 diff --git a/app/vmselect/prometheus/prometheus.go b/app/vmselect/prometheus/prometheus.go
 index c3b66bc..fb8302c 100644
 --- a/app/vmselect/prometheus/prometheus.go
@@ -431,7 +469,7 @@ index cc43ba1..fc76421 100644
  
  // DeduplicateSamples removes samples from src* if they are closer to each other than dedupInterval in milliseconds.
 diff --git a/lib/storage/merge.go b/lib/storage/merge.go
-index e452298..87e5d5a 100644
+index e452298..5924f18 100644
 --- a/lib/storage/merge.go
 +++ b/lib/storage/merge.go
 @@ -1,3 +1,4 @@
@@ -508,7 +546,7 @@ index e452298..87e5d5a 100644
  		if pendingBlockIsEmpty {
  			// Load the next block if pendingBlock is empty.
  			pendingBlock.CopyFrom(b)
-@@ -153,6 +197,18 @@ func mergeBlockStreamsInternal(ph *partHeader, bsw *blockStreamWriter, bsm *bloc
+@@ -153,6 +197,19 @@ func mergeBlockStreamsInternal(ph *partHeader, bsw *blockStreamWriter, bsm *bloc
  	if !pendingBlockIsEmpty {
  		bsw.WriteExternalBlock(pendingBlock, ph, &localRowsMerged)
  	}
@@ -518,6 +556,7 @@ index e452298..87e5d5a 100644
 +		}
 +		j.flush(bsw, ph, true)
 +		ph.LocalStage = max(j.stage, j.preserve)
++		ph.LocalCentered = j.stage > 0 || j.preserveCentered
 +		localRead.AddInt64(int64(j.read))
 +		localWrite.AddInt64(int64(bsw.timestampsBlockOffset + bsw.valuesBlockOffset + bsw.indexBlockOffset - j.written))
 +	}
@@ -528,14 +567,15 @@ index e452298..87e5d5a 100644
  }
  
 diff --git a/lib/storage/part_header.go b/lib/storage/part_header.go
-index 42c037e..3ffdfe2 100644
+index 42c037e..3f7fc4e 100644
 --- a/lib/storage/part_header.go
 +++ b/lib/storage/part_header.go
-@@ -17,6 +17,11 @@ import (
+@@ -17,6 +17,12 @@ import (
  
  // partHeader represents part header.
  type partHeader struct {
 +	LocalPolicy     string `json:",omitempty"`
++	LocalCentered   bool   `json:",omitempty"`
 +	LocalStage      int    `json:",omitempty"`
 +	LocalChecked    bool   `json:",omitempty"`
 +	LocalNextExpiry int64  `json:",omitempty"`
@@ -543,11 +583,12 @@ index 42c037e..3ffdfe2 100644
  	// RowsCount is the total number of rows in the part.
  	RowsCount uint64
  
-@@ -40,6 +45,10 @@ func (ph *partHeader) String() string {
+@@ -40,6 +46,11 @@ func (ph *partHeader) String() string {
  
  // Reset resets the ph.
  func (ph *partHeader) Reset() {
 +	ph.LocalPolicy = ""
++	ph.LocalCentered = false
 +	ph.LocalStage = 0
 +	ph.LocalChecked = false
 +	ph.LocalNextExpiry = 0

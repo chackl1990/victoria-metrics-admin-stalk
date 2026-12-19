@@ -25,3 +25,8 @@ __pycache__/
 /config/.downsampling.*
 
 /bin/
+/config/settings.yml
+/config/rules.yml
+/config/.settings.*
+/config/settings.yml.*
+/config/rules.yml.*

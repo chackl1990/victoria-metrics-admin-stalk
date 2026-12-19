@@ -1,0 +1,22 @@
+version: 6
+downsampling:
+  enabled: true
+  periods: ['30d:1m', '400d:5m']
+  fallback: last
+  avg_alignment: center
+  require_rules: true
+maintenance:
+  enabled: true
+  read_mib_s: 8
+  write_mib_s: 2
+  work_percent: 15
+  free_percent: 15
+  check_interval_seconds: 3600
+  pause_seconds: 30
+api:
+  refresh_before_job: true
+  refresh_interval_seconds: 900
+  timeout_seconds: 10
+  persistent_cache: true
+  cache_max_age_seconds: 0
+  use_cache_on_error: true

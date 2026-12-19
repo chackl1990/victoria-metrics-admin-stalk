@@ -28,20 +28,21 @@ var _ = metrics.NewGauge("vm_local_maintenance_active", func() float64 {
 // A single cooperative worker. Charge actual compressed block sizes and
 // elapsed work time, without changing the priority of request goroutines.
 type localJob struct {
-	timer         *time.Timer
-	nameBuf       []byte
-	mn            MetricName
-	preserve      int
-	c             *localConfig
-	pt            *partition
-	stage         int
-	start         time.Time
-	read, written uint64
-	id            TSID
-	fold          localFold
-	buf           []int64
-	out           Block
-	err           error
+	timer            *time.Timer
+	nameBuf          []byte
+	mn               MetricName
+	preserveCentered bool
+	preserve         int
+	c                *localConfig
+	pt               *partition
+	stage            int
+	start            time.Time
+	read, written    uint64
+	id               TSID
+	fold             localFold
+	buf              []int64
+	out              Block
+	err              error
 }
 
 func (j *localJob) pace(b *Block, w *blockStreamWriter, stop <-chan struct{}) error {
@@ -136,7 +137,17 @@ func (j *localJob) add(w *blockStreamWriter, b *Block, ph *partHeader) {
 		return
 	}
 	for i := b.nextIdx; i < len(b.timestamps); i++ {
-		j.fold.push(b.timestamps[i], decimal.ToFloat(b.values[i], b.bh.Scale), j.stage)
+		t := b.timestamps[i]
+		stage := j.stage
+		if j.fold.mode == "avg" && stage > 0 {
+			// Keep the entire cross-month window in its original partitions.
+			// LocalResult joins both halves before computing the centered mean.
+			half := j.c.tiers[1].Interval / 2
+			if t < j.pt.tr.MinTimestamp+half || t > j.pt.tr.MaxTimestamp-half {
+				stage = 0
+			}
+		}
+		j.fold.push(t, decimal.ToFloat(b.values[i], b.bh.Scale), stage)
 	}
 	j.flush(w, ph, false)
 }
@@ -180,7 +191,7 @@ func (tb *table) localWatcher() {
 			return
 		}
 		afterIdle = false
-		if localYield.Load() != 0 {
+		if localYield.Load() != 0 || !refreshForJob() {
 			continue
 		}
 		refs := tb.GetAllPartitions(nil)
@@ -216,6 +227,9 @@ func needStop(ch <-chan struct{}) bool {
 // Reserve only disk parts. Connected components of overlapping target
 // buckets must be merged together, otherwise a bucket can span files.
 func (c *localConfig) shortDue(pw *partWrapper, now int64) bool {
+	if c.minTTL == 0 {
+		return false
+	}
 	h := &pw.p.ph
 	due := h.LocalNextExpiry
 	if !h.LocalChecked || h.LocalPolicy != c.expiryKey {
@@ -246,7 +260,7 @@ func (c *localConfig) nextGroup(all []*partWrapper, now int64) ([]*partWrapper, 
 	width := c.tiers[1].Interval
 	end := all[0].p.ph.MaxTimestamp
 	i := 1
-	for i < len(all) && all[i].p.ph.MinTimestamp/width <= end/width {
+	for i < len(all) && (all[i].p.ph.MinTimestamp/width <= end/width || center(all[i].p.ph.MinTimestamp, width) <= center(end, width)) {
 		end = max(end, all[i].p.ph.MaxTimestamp)
 		i++
 	}
@@ -297,9 +311,16 @@ var pendingMonths = metrics.NewCounter("vm_local_maintenance_pending_partitions"
 var progress = metrics.NewCounter("vm_local_maintenance_progress_percent")
 
 func (tb *table) refreshBacklog() uint64 {
+	c := currentLocal()
+	if !c.active() || !c.Maintenance.Enabled {
+		pendingJobs.Set(0)
+		pendingBytes.Set(0)
+		pendingMonths.Set(0)
+		progress.Set(100)
+		return 0
+	}
 	refs := tb.GetAllPartitions(nil)
 	defer tb.PutPartitions(refs)
-	c := currentLocal()
 	now := time.Now().UnixMilli()
 	var jobs, size, months uint64
 	var scratch []*partWrapper
@@ -349,7 +370,7 @@ func (tb *table) refreshBacklog() uint64 {
 	return jobs
 }
 func (pt *partition) localStep(stop <-chan struct{}, shortOnly bool, c *localConfig) bool {
-	if pt.s.isReadOnly.Load() {
+	if !c.active() || !c.Maintenance.Enabled || pt.s.isReadOnly.Load() {
 		return false
 	}
 	pws, stage := pt.reserveLocal(time.Now().UnixMilli(), shortOnly, c)
@@ -368,6 +389,7 @@ func (pt *partition) localStep(stop <-chan struct{}, shortOnly bool, c *localCon
 	j := &localJob{c: c, pt: pt, stage: stage, start: time.Now()}
 	if stage == 0 {
 		j.preserve = pws[0].p.ph.LocalStage
+		j.preserveCentered = pws[0].p.ph.LocalCentered
 	}
 	err := pt.mergeLocal(pws, stop, true, false, nil, j)
 	if err != nil {
@@ -383,6 +405,9 @@ func (pt *partition) localStep(stop <-chan struct{}, shortOnly bool, c *localCon
 
 // Disk merges still resolve each deadline to persist the next expiry.
 func (c *localConfig) recentParts(bsrs []*blockStreamReader, now int64) bool {
+	if c.minTTL == 0 {
+		return true
+	}
 	for _, bsr := range bsrs {
 		if bsr.ph.MinTimestamp < now-c.minTTL {
 			return false

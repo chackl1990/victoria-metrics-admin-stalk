@@ -27,13 +27,13 @@ Accept an unauthenticated HTTP GET on a stable internal URL, for example `/api/v
 | primary | Required for enabled rules. Use avg for an arithmetic mean or last for the final signed value. |
 | retention | Optional positive duration such as 7d, 90d or 2y. Supported units are ms, s, m, h, d, w and y. Cannot extend the local global retention limit. |
 
-Use lowercase keys and omit unused optional fields. Do not send nulls, additional fields, duplicate keys, comments or trailing JSON. The HTTP client accepts at most 4 MiB, waits at most 10 seconds, and does not follow redirects. Return a non-200 status such as 503 on internal errors. **An empty rules array is an intentional reset** to YAML and replaces the last good API document. Do not return an empty array to signal a failed database lookup.
+Use lowercase keys and omit unused optional fields. Do not send nulls, additional fields, duplicate keys, comments or trailing JSON. The HTTP client accepts at most 4 MiB, defaults to a 10-second timeout, and does not follow redirects. Return a non-200 status such as 503 on internal errors. **An empty rules array is an intentional reset** to YAML and replaces the last good API document. Do not return an empty array to signal a failed database lookup.
 
 ## Precedence and retention
 
 1. The first matching API rule wins, including over a local YAML match. Put specific rules first. A second API match increments the conflict counter and does not change the result.
 2. An API match covers the entire rule. With no retention field, only global retention applies. An API wildcard can therefore override seven-day YAML expiry. Put the explicit raw seven-day rule from the example first if that exception must always hold.
-3. For series without an API match, use local YAML short retention and ordered local rules. Unmatched series use last. Keep the two age thresholds, worker limits and global retention in local configuration.
+3. For series without an API match, use the first match in optional `config/rules.yml` with the same version 1 document structure. Unmatched series use last only when at least one rule exists. Without rules, local downsampling and expiry stop. Keep the two age thresholds, worker limits and global retention in local configuration.
 
 Retention changes can permanently delete history. Use HTTP only on a trusted isolated network. Anyone able to change the response could set destructive retention rules. Use HTTPS if the network is not trusted. Do not include credentials in the URL or commit the actual endpoint to Git.
 
@@ -43,10 +43,9 @@ Set these values in the local, ignored `.env` file. Leave VM_RULES_URL empty for
 
 ```dotenv
 VM_RULES_URL=http://monitoring:8080/api/v1/downsampling
-VM_RULES_INTERVAL=15m
 ```
 
-The interval can range from 1m to 24h. Recreate the service to pick up environment changes. Editing the mounted YAML or changing the API response needs no rebuild. Wait for the next poll or request a reload.
+Configure `api.refresh_interval_seconds` in `config/settings.yml` from 60 to 86400 seconds. Before every maintenance job the service also checks the local files and requests the API unless the last successful refresh was less than 30 seconds ago. Recreate the service to pick up environment changes. Editing the mounted YAML or changing the API response needs no rebuild. Wait for the next poll or request a reload.
 
 ```sh
 curl -fsS -X POST http://127.0.0.1:8428/api/v1/admin/downsampling/reload
@@ -55,7 +54,7 @@ curl -fsS http://127.0.0.1:8428/metrics | grep '^vm_local_'
 
 The reload endpoint reuses the rollup cache reset authorization and CSRF checks. Restrict its network access. The response includes source (api, cache or yaml), changed, api_rules and degraded. A successful response with degraded=true means fallback is in use. Invalid local YAML keeps the active policy on reload and prevents startup when no valid local base exists. A changed policy is published atomically under the query gate with a rollup cache reset. An active maintenance job keeps its original policy. Reload cannot restore discarded samples or guarantee recomputation of completed groups.
 
-A changed, valid response is stored in `/data/adminstalk/downsampling-cache.json` using an atomic file replacement and checksum. The last accepted document has no time limit. After a network or validation failure the service uses its previous document, or YAML alone if none is available. The file is associated with a hash of the URL. Changing or clearing the URL prevents reuse of an unrelated cache. Protect this directory and its backups.
+A changed, valid response is stored in `/data/adminstalk/downsampling-cache.json` using an atomic file replacement and checksum. By default the last accepted document has no time limit. After a network or validation failure the service uses its previous document, or YAML alone if none is available. The file is associated with a hash of the URL. Changing or clearing the URL prevents reuse of an unrelated cache. Protect this directory and its backups.
 
 ## Metrics
 

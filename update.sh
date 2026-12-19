@@ -56,7 +56,11 @@ esac
 backup=vm-local:previous-$project
 healthy=vm-local:healthy-$project
 activate() {
-  VM_RUNTIME_IMAGE="$1" VM_SLOT="$2" docker compose -f compose.yaml up -d \
+  policy=settings.yml
+  if [ "$2" != "$VM_CANDIDATE" ] && [ ! -f "bin/$2/settings-v6" ]; then
+    policy=downsampling.yml
+  fi
+  VM_POLICY_FILE="$policy" VM_RUNTIME_IMAGE="$1" VM_SLOT="$2" docker compose -f compose.yaml up -d \
     --no-deps --force-recreate --no-build --pull never --wait --wait-timeout 360 victoriametrics
 }
 link_slot() {
@@ -112,7 +116,7 @@ validate() {
     --mount "type=bind,src=$PWD/config,dst=/config,readonly" \
     --entrypoint /victoria-metrics-prod "$runtime" \
     -storageDataPath=/tmp/vm-check -httpListenAddr=127.0.0.1:8428 \
-    -local.downsamplingConfig=/config/downsampling.yml -local.visibilityInterval=500ms \
+    -local.downsamplingConfig=/config/settings.yml -local.visibilityInterval=500ms \
     -retentionPeriod=5y -memory.allowedBytes=128MB) || return 1
   trap 'docker rm -f "$cid" >/dev/null 2>&1 || :' EXIT
   i=0
@@ -142,6 +146,7 @@ if [ -n "$id" ] && [ -z "$previous" ]; then
   run docker image tag "$backup" "$healthy"
   link_slot "$previous" current
 fi
+: > "$slot/settings-v6"
 phase=activate
 if ! run activate "$runtime" "$VM_CANDIDATE"; then restore; exit 1; fi
 phase=record

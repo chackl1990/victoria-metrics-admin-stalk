@@ -46,7 +46,6 @@ services:
     user: "0:0"
     environment:
       VM_RULES_URL: "${VM_RULES_URL:-}"
-      VM_RULES_INTERVAL: "${VM_RULES_INTERVAL:-15m}"
     deploy:
       resources:
         limits:
@@ -99,7 +98,7 @@ services:
       - '--dedup.minScrapeInterval=0s'
       - '--inmemoryDataFlushInterval=5m'
       - '--local.visibilityInterval=500ms'
-      - '--local.downsamplingConfig=/config/downsampling.yml'
+      - '--local.downsamplingConfig=/config/${VM_POLICY_FILE:-settings.yml}'
     healthcheck:
       test: ["CMD", "/vm-healthcheck-r5"]
       interval: 30s
