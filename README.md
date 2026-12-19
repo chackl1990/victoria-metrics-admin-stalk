@@ -78,7 +78,26 @@ rules:
 - **last** preserves the final observed value and its sign. Use it for cumulative energy, byte counters, states, histogram buckets and unknown sensors. Resets inside a bucket can disappear.
 - Buckets align to UTC and retain the final actual timestamp. Rules select individual series. They never combine different label sets. Put specific rules first. Unmatched series use `last`.
 
-A single background worker processes eligible groups of parts, including existing history. It prioritizes short retention. The default targets are 8 MiB/s read, 2 MiB/s write, 15% active time, 15% free disk reserve and a 30-second pause. A group can span an entire month. Normal merges and ingestion also use disk and CPU. Queries can reflect the policy before physical compaction completes.
+A single background worker processes eligible groups of parts, including existing history. It prioritizes short retention. The default targets are 8 MiB/s read, 2 MiB/s write, 15% active time and a 15% free disk reserve. A group can span an entire month. Normal merges and ingestion also use disk and CPU. Queries can reflect the policy before physical compaction completes.
+
+### Maintenance schedule
+
+The worker checks for short retention and downsampling work at startup. The following settings belong in the existing `maintenance` section of `config/downsampling.yml`.
+
+```yaml
+maintenance:
+  read_mib_s: 8
+  write_mib_s: 2
+  work_percent: 15
+  free_percent: 15
+  check_interval_seconds: 3600
+  pause_seconds: 30
+```
+
+- **Empty queue** — `check_interval_seconds` defaults to 3600. The worker waits one hour before scanning again. Newly eligible data can wait until that scan.
+- **Pending jobs** — `pause_seconds` defaults to 30. The worker waits this long before starting work found at startup, between jobs and before retrying deferred work. If an idle scan finds work, the first job can start immediately. After the last job the hourly interval applies again.
+
+Both fields are optional integers from 1 to 86400 seconds. Existing policies keep their explicit values. Reloading a timing change accounts for time already spent waiting. Routine API refreshes do not restart the countdown. The schedule controls only this background worker. Manual range deletion, normal storage merges, data flushing and the monitoring API refresh interval are independent.
 
 ## Monitoring rules and reload
 
@@ -114,7 +133,7 @@ Inspect `source`, `degraded` and `api_rules` in the response. A job already runn
 | `vm_local_downsampling_api_up` | 1 after successful API validation, 0 when disabled or unavailable |
 | `vm_local_downsampling_cache_active` | 1 when using cached remote rules during an outage |
 
-Check both pending and active values. The queue refreshes between jobs. An empty queue shows 100% even when zero jobs have run. New work can reduce this percentage. See the [metric reference](docs/monitoring-api.md) for all counters.
+Check both pending and active values. Queue estimates refresh at startup, after jobs and at each idle scan. They can be up to one idle interval old. An empty queue shows 100% even when zero jobs have run. New work can reduce this percentage. See the [metric reference](docs/monitoring-api.md) for all counters.
 
 ## Delete a time range
 

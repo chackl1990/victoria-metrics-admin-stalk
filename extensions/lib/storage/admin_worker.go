@@ -132,14 +132,45 @@ func (j *localJob) add(w *blockStreamWriter, b *Block, ph *partHeader) {
 	j.flush(w, ph, false)
 }
 
-func (tb *table) localWatcher() {
+// Keep the start of the wait across reloads. Changing a timing setting takes
+// effect immediately without letting frequent API changes postpone a scan.
+func (tb *table) waitLocal(idle bool) bool {
+	started := time.Now()
 	for {
-		tb.refreshBacklog()
+		c := currentLocal()
+		seconds := c.Maintenance.Pause
+		if idle {
+			seconds = c.Maintenance.CheckInterval
+		}
+		timer := time.NewTimer(time.Duration(seconds)*time.Second - time.Since(started))
 		select {
 		case <-tb.stopCh:
-			return
-		case <-time.After(time.Duration(currentLocal().Maintenance.Pause) * time.Second):
+			timer.Stop()
+			return false
+		case <-c.changed:
+			timer.Stop()
+		case <-timer.C:
+			return true
 		}
+	}
+}
+
+func (tb *table) localWatcher() {
+	// Scan on startup and immediately after each job. An idle scan that finds
+	// work can start it directly. Keep the startup grace and busy retry delay.
+	afterIdle := false
+	for {
+		if tb.refreshBacklog() == 0 {
+			if !tb.waitLocal(true) {
+				return
+			}
+			afterIdle = true
+			continue
+		}
+		if !afterIdle && !tb.waitLocal(false) {
+			return
+		}
+		afterIdle = false
 		if localYield.Load() != 0 {
 			continue
 		}
@@ -251,7 +282,7 @@ var pendingBytes = metrics.NewCounter("vm_local_maintenance_pending_bytes")
 var pendingMonths = metrics.NewCounter("vm_local_maintenance_pending_partitions")
 var progress = metrics.NewCounter("vm_local_maintenance_progress_percent")
 
-func (tb *table) refreshBacklog() {
+func (tb *table) refreshBacklog() uint64 {
 	refs := tb.GetAllPartitions(nil)
 	defer tb.PutPartitions(refs)
 	c := currentLocal()
@@ -288,6 +319,7 @@ func (tb *table) refreshBacklog() {
 	} else {
 		progress.Set(done * 100 / (done + jobs))
 	}
+	return jobs
 }
 func (pt *partition) localStep(stop <-chan struct{}, shortOnly bool, c *localConfig) bool {
 	if pt.s.isReadOnly.Load() {

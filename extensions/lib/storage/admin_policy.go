@@ -16,13 +16,15 @@ type localRule struct {
 	compiled retentionFilter
 }
 type maintenance struct {
-	Read    int `yaml:"read_mib_s"`
-	Write   int `yaml:"write_mib_s"`
-	Work    int `yaml:"work_percent"`
-	Reserve int `yaml:"free_percent"`
-	Pause   int `yaml:"pause_seconds"`
+	Read          int `yaml:"read_mib_s"`
+	Write         int `yaml:"write_mib_s"`
+	Work          int `yaml:"work_percent"`
+	Reserve       int `yaml:"free_percent"`
+	CheckInterval int `yaml:"check_interval_seconds"`
+	Pause         int `yaml:"pause_seconds"`
 }
 type localConfig struct {
+	changed     chan struct{} // closed when a new policy is published
 	remote      []remoteRule
 	minTTL      int64
 	expiryKey   string
@@ -56,12 +58,15 @@ func LoadLocalConfig(path string) ([]string, error) {
 	return c.Expire, nil
 }
 func parseLocal(data []byte) (*localConfig, error) {
-	c := new(localConfig)
+	c := &localConfig{Maintenance: maintenance{CheckInterval: 3600, Pause: 30}, changed: make(chan struct{})}
 	if err := yaml.UnmarshalStrict(data, c); err != nil {
 		return nil, err
 	}
 	m := c.Maintenance
-	if c.Version != 5 || len(c.Periods) != 2 || c.Fallback != "last" || len(c.Expire) == 0 || m.Read < 1 || m.Read > 1024 || m.Write < 1 || m.Write > 1024 || m.Work < 1 || m.Work > 100 || m.Pause < 1 || m.Pause > 86400 || m.Reserve < 1 || m.Reserve > 90 {
+	if m.CheckInterval < 1 || m.CheckInterval > 86400 || m.Pause < 1 || m.Pause > 86400 {
+		return nil, fmt.Errorf("maintenance.check_interval_seconds and maintenance.pause_seconds must each be 1..86400")
+	}
+	if c.Version != 5 || len(c.Periods) != 2 || c.Fallback != "last" || len(c.Expire) == 0 || m.Read < 1 || m.Read > 1024 || m.Write < 1 || m.Write > 1024 || m.Work < 1 || m.Work > 100 || m.Reserve < 1 || m.Reserve > 90 {
 		return nil, fmt.Errorf("invalid v5 config or maintenance limits")
 	}
 	for i, p := range c.Periods {

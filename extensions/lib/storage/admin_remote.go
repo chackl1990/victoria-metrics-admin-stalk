@@ -358,7 +358,11 @@ func (m *policyManager) reload(ctx context.Context, publish func(func())) (resul
 	b, _ := json.Marshal(m.previous)
 	digest := sha256.Sum256(append(data, b...))
 	if digest != m.digest {
-		publish(func() { live.Store(c) })
+		publish(func() {
+			if prev := live.Swap(c); prev != nil && prev.changed != nil {
+				close(prev.changed)
+			}
+		})
 		m.digest = digest
 		result.Changed = true
 		activeRules.Set(uint64(len(c.Rules) + len(c.remote)))

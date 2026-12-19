@@ -24,7 +24,8 @@ maintenance:
   write_mib_s: 2      # 1..1024 MiB/s
   work_percent: 15    # 1..100, target active share of elapsed time
   free_percent: 15    # 1..90, disk reserve
-  pause_seconds: 30   # 1..86400, delay between jobs
+  check_interval_seconds: 3600  # 1..86400, idle interval between scans
+  pause_seconds: 30             # 1..86400, delay between jobs or retries
 
 # First matching rule wins. Use unique names. Regexes match full label values.
 # avg = arithmetic mean. last = final observed value, including its sign.
