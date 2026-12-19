@@ -23,3 +23,5 @@ __pycache__/
 /config/downsampling.yml
 /config/downsampling.yml.*
 /config/.downsampling.*
+
+/bin/

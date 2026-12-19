@@ -1,12 +1,12 @@
 # VictoriaMetrics AdminStalk
 
-AdminStalk builds a single-node VictoriaMetrics Community server from source. It adds age-based downsampling, retention by series, live rules from a monitoring server and deletion within a time range. Docker Compose manages one server and one local data directory.
+AdminStalk builds a single-node VictoriaMetrics Community server from source. It adds age-based downsampling, retention by series, live rules from a monitoring server and deletion within a time range. A disposable Go container builds the executable. The official VictoriaMetrics runtime image runs that executable from a read-only host mount. Only the server stays running.
 
 **Keep a separate, restorable backup.** Aggregation replaces original samples. Retention and deletion remove data permanently. Changing a rule or switching images cannot reconstruct discarded values. Use only one writer per data directory.
 
 ## Start the server
 
-Use Docker Engine with BuildKit, Docker Compose v2 with `--wait` support, Git and a POSIX shell. The build downloads a Go image and Community source archives. No host Go installation is required.
+Use a local Linux Docker Engine with BuildKit, Docker Compose v2 with `--wait` support, Git, sha256sum and a POSIX shell. The project filesystem must allow executable mounts, hard links and symlinks. The build downloads a Go image and Community source archives. No host Go installation is required.
 
 ```sh
 git clone https://github.com/chackl1990/victoria-metrics-admin-stalk.git
@@ -18,7 +18,7 @@ sh config/init.sh
 
 Before starting, review [.env.example](.env.example), [compose.yaml](compose.yaml) and the local policy in `config/downsampling.yml`. For an existing installation, set `VM_DATA` to the actual directory containing `data`, `indexdb` and `metadata`. Compose requires the directory to exist. An empty directory starts an empty database.
 
-The supplied Compose file runs as **UID/GID 0:0** and publishes ports on **all IPv4 interfaces**. Set `VM_BIND=127.0.0.1` for host-only access. Restrict ingestion and administrative endpoints to trusted callers. The supplied configuration has no authentication.
+The database runs as **UID/GID 0:0** and publishes ports on **all IPv4 interfaces**. Set `VM_BIND=127.0.0.1` for host-only access. Restrict ingestion and administrative endpoints to trusted callers. The supplied configuration has no authentication.
 
 ```sh
 docker compose config -q
@@ -41,7 +41,7 @@ Open [VMUI](http://127.0.0.1:8428/vmui/) on the Docker host. Commands below assu
 | `VM_VERSION` | `latest` | Resolve the stable Community tag at build time or pin a tag such as `v1.158.0` |
 | `VM_SHA256` | empty | Optional source archive checksum for a pinned tag |
 | `GO_IMAGE` | `golang:1.27-bookworm` | Builder image |
-| `IMAGE_TAG` | `r6-stable` | Local tag under `vm-local` |
+| `VM_BUILD_CPUS` | `2` | Positive integer CPU limit for compilation only |
 | `VM_RULES_URL` | empty | Internal HTTP or HTTPS endpoint. Empty selects local YAML only. |
 | `VM_RULES_INTERVAL` | `15m` | Configuration refresh interval from `1m` to `24h` |
 
@@ -49,7 +49,7 @@ Compose sets a 16 GB memory limit, a 12 GB reservation, automatic restart and a 
 
 ## Downsampling and retention
 
-Both `./update.sh` and `docker compose up` create `config/downsampling.yml` from the example when the file is absent. Run `sh config/init.sh` before first startup to customize it in advance. A regular file is never overwritten, even if it is empty or invalid. Keep an independent backup of your local policy. Git ignores it and the image excludes it.
+Both `./update.sh` and a subsequent `docker compose up` create `config/downsampling.yml` from the example when the file is absent. Run `sh config/init.sh` before first startup to customize it in advance. A regular file is never overwritten, even if it is empty or invalid. Keep an independent backup of your local policy. Git ignores it and the image excludes it.
 
 The wrapper initializes the file on the host. Direct Compose startup uses a one-shot BusyBox container with write access to `./config` and no network. The database mounts the directory read-only. When Compose creates the file as root, edit it with appropriate permissions. Restarting an existing container does not rerun initialization.
 
@@ -120,18 +120,46 @@ Check both pending and active values. The queue refreshes between jobs. An empty
 
 Use the [preview and deletion procedure](DELETE.md) before calling `POST /api/v1/admin/tsdb/delete_series`. Supply `match[]` and both `start` and `end`. Bounds are inclusive to the millisecond. **Omitting both bounds deletes entire matching series.** A bounded request commits across the affected monthly partitions on this server. Later writes can repopulate the range. After a crash, let the same build complete journal recovery before changing binaries.
 
-## Build, health and recovery
+## Build and start
 
-Run `./update.sh` from the project directory. The script builds a candidate locally, verifies its version and waits for Compose health during activation. The [build script](build/compile.sh) checks [known archive digests](build/known-releases.sha256), applies the source changes and compiles the server and probe. Unknown tags without a supplied digest emit a warning. A source change can require manual patch maintenance.
+Run `./update.sh` for the first installation and every new build. Plain `docker compose up` requires existing binaries. Keep the same Compose project directory and project name. Back up the data and the local policy before activation.
 
-The build starts the server with the example policy in temporary storage. The final image verifies the probe executable. Compose polls `/health` every 30 seconds with a five-second timeout, three retries and a five-minute start period. HTTP 200 confirms availability only. An unhealthy status alone does not restart a running process.
+1. The host initializes the local policy and builds the [builder image](Dockerfile). The builder profile is excluded from normal startup.
+2. Compose runs the builder once with `--rm`. It receives an empty output directory and a named Go cache. It has no production storage, Docker socket or production policy. The [compiler](build/compile.sh) verifies [known digests](build/known-releases.sha256) and warns when a tag has no configured checksum. The [exporter](build/export.sh) writes the two executables, checksums and licenses to a new directory under `bin/`. Compose removes the container before the wrapper starts the official image.
+3. The wrapper verifies the files and pulls `victoriametrics/victoria-metrics` at the resolved source tag. It starts the mounted executable with the local policy in an isolated container without networking, published ports or production data. It removes this container after checking health.
+4. Compose starts the official image with the new files mounted read-only at `/victoria-metrics-prod` and `/vm-healthcheck-r5`. The process uses `-storageDataPath=/data`. The image name identifies the runtime, while the actual executable contains the AdminStalk changes.
+5. The wrapper records the healthy release under `bin/current` and preserves the prior pair under `bin/previous` when available. Keep these links and their targets. Old and failed release directories can accumulate. Check live mounts before removing any unused directories.
+
+The wrapper uses version-specific mounts. Use `docker compose stop victoriametrics` and `docker compose start victoriametrics` to preserve the running configuration across a planned stop. A direct `docker compose up` uses `bin/current` and the configured image tag, which defaults to `latest`. Use the wrapper to keep the runtime matched to its source release.
+
+## Health and recovery
+
+Compose polls `/health` every 30 seconds with a five-second timeout, three retries and a five-minute start period. HTTP 200 confirms availability only. An unhealthy status alone does not restart a running process.
 
 ```sh
 cat .vm-update/status.json
 docker compose logs --tail=100 victoriametrics
 docker compose exec -T victoriametrics /vm-healthcheck-r5
+docker compose exec -T victoriametrics /victoria-metrics-prod -version
+docker inspect --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}' victoria-metrics
 ```
 
-For a planned shutdown use `docker compose stop` and resume with `docker compose start`. On build or version failure the wrapper leaves a running service alone or tries to restart the previous stopped service. A saved healthy image takes precedence over a different stopped candidate. Activation failure triggers a best-effort restore. The wrapper returns a nonzero exit code on failure even if recovery succeeds. Read `phase`, `failed_stage`, `fallback` and the referenced log in the status file. The first deployment has no previous image to restore.
+A failed build or candidate check leaves a running service alone or attempts to restart the stopped service. An activation failure triggers a best-effort restore of the previous image and executable pair. The first transition from the self-contained AdminStalk image copies its server and health probe before replacement. The first installation has no previous pair. The wrapper exits nonzero after a failed deployment even if recovery succeeds. Check `phase`, `failed_stage`, `fallback` and the referenced log. Rolling back executables cannot undo database changes.
+
+## Compare CPU use
+
+```sh
+docker top victoria-metrics
+docker stats --no-stream victoria-metrics
+./cpu.sh 60
+```
+
+The [CPU sampler](cpu.sh) requires curl and readable cgroup v2 counters on the local Linux Docker host. It compares process CPU seconds from the HTTP endpoint with container CPU time over the same interval. Set `VM_METRICS_URL` to the full metrics URL if the published port cannot be detected. The script prints both one-core and total-core percentages. Small differences can arise from sampling offsets and the short-lived health probe. Docker statistics may use a much shorter interval than dashboard queries.
+
+For an interactive process view without installing anything inside the server, run the following command and press `q` to exit. The temporary monitor appears in its own output.
+
+```sh
+docker run --rm -it --network none --cap-drop ALL --pid=container:victoria-metrics busybox:1.37.0 top -d 2
+```
 
 This is an unofficial Community modification. See [source attribution](ATTRIBUTION.txt) and the [Apache 2.0 license](LICENSE).

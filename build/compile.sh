@@ -69,7 +69,7 @@ go build -mod=vendor -buildvcs=false -trimpath \
   -ldflags="-s -w -X github.com/VictoriaMetrics/VictoriaMetrics/lib/buildinfo.Version=vm-local-$version-r6" \
   -o "$out/victoria-metrics" ./app/victoria-metrics
 "$out/victoria-metrics" -version
-mkdir -p "$out/licenses" "$out/data" "$out/tmp"
+mkdir -p "$out/licenses"
 cp LICENSE "$out/licenses/LICENSE-upstream"
 cp "$root"/LICENSE "$root"/ATTRIBUTION.txt "$out/licenses/"
 cp "$(go env GOROOT)/LICENSE" "$out/licenses/LICENSE-Go"

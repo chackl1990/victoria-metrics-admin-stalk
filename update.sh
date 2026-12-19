@@ -37,53 +37,116 @@ run() {
   (set +e; "$@"; printf '%s\n' "$?" >"$state/exit") 2>&1 | tee -a "$log"
   [ -f "$state/exit" ] && [ "$(cat "$state/exit")" = 0 ]
 }
-run dc config -q
+run dc --profile build config -q
 phase=config
 run sh config/init.sh
 phase=preflight
-target=$(dc config --images victoriametrics | sed -n '/^vm-local:/p')
-case "$target" in vm-local:*) ;; *) echo "Unexpected image name $target" >&2; exit 1;; esac
 project=$(dc config --format json | sed -n 's/^  "name": "\([^"]*\)",*$/\1/p')
 case "$project" in ''|*[!a-zA-Z0-9_-]*) echo "Cannot determine Compose project" >&2; exit 1;; esac
-backup=vm-local:previous-$project
-candidate=r6-build-$(date -u +%s)-$$
+mkdir -p bin
+slot=$(mktemp -d bin/release-XXXXXXXX)
+export VM_CANDIDATE=${slot#bin/}
 id=$(dc ps -a -q victoriametrics)
+previous=$(readlink bin/current || :)
+case "$previous" in
+  '') [ ! -e bin/current ] || { echo 'bin/current must be a managed symlink' >&2; exit 1; } ;;
+  release-*|legacy-*) [ -x "bin/$previous/victoria-metrics-prod" ] || exit 1 ;;
+  *) echo 'Unexpected bin/current target' >&2; exit 1 ;;
+esac
+backup=vm-local:previous-$project
 healthy=vm-local:healthy-$project
-if [ -n "$id" ]; then
-  previous=$(docker inspect -f '{{.Image}}' "$id")
-  if [ "$(docker inspect -f '{{.State.Running}}' "$id")" = false ] &&
-     saved=$(docker image inspect -f '{{.Id}}' "$healthy" 2>/dev/null) &&
-     [ "$previous" != "$saved" ]; then
-    # A failed deployment may have left a different, stopped candidate behind.
-    previous=$saved
-    id=
-  fi
-elif saved=$(docker image inspect -f '{{.Id}}' "$healthy" 2>/dev/null); then
-  previous=$saved
-fi
-if [ -n "$previous" ]; then docker image tag "$previous" "$backup"; fi
+activate() {
+  VM_RUNTIME_IMAGE="$1" VM_SLOT="$2" docker compose -f compose.yaml up -d \
+    --no-deps --force-recreate --no-build --pull never --wait --wait-timeout 360 victoriametrics
+}
+link_slot() {
+  ln -s "$1" "bin/.$2-$$" && mv -Tf "bin/.$2-$$" "bin/$2"
+}
 restore() {
-  if [ -z "$previous" ]; then fallback=no_previous_image; return; fi
   if [ -n "$id" ] && running=$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null); then
     if [ "$running" = true ]; then fallback=unchanged
     elif run docker start "$id"; then fallback=restarted
     else fallback=failed; fi
-  elif run docker image tag "$backup" "$target" && run dc up -d --no-deps --no-build --wait --wait-timeout 360 victoriametrics; then
-    fallback=restored
-  else fallback=failed; fi
+  elif [ -n "$previous" ]; then
+    if run activate "$backup" "$previous"; then fallback=restored
+    else fallback=failed; fi
+  else fallback=no_previous_image; fi
 }
-build_candidate() { IMAGE_TAG="$candidate" docker compose -f compose.yaml --progress plain build victoriametrics; }
-phase=build
-if ! run build_candidate; then restore; exit 1; fi
-phase=verify
-if ! run docker run --rm --network none "vm-local:$candidate" -version; then restore; exit 1; fi
-phase=activate
-if ! run docker image tag "vm-local:$candidate" "$target" || ! run dc up -d --no-deps --no-build --wait --wait-timeout 360 victoriametrics; then
-  if [ -n "$previous" ]; then docker image tag "$backup" "$target"; fi
-  restore
-  exit 1
+# Preserve the image together with its matching binary. Stopped failed candidates
+# must not replace the last successful pair.
+if [ -n "$id" ]; then
+  old_image=$(docker inspect -f '{{.Image}}' "$id")
+  if [ -n "$previous" ] && [ "$(docker inspect -f '{{.State.Running}}' "$id")" = false ] &&
+     saved=$(docker image inspect -f '{{.Id}}' "$healthy" 2>/dev/null) && [ "$saved" != "$old_image" ]; then
+    old_image=$saved
+    id=
+  fi
+  run docker image tag "$old_image" "$backup"
+elif [ -n "$previous" ]; then
+  run docker image tag "$healthy" "$backup"
 fi
-docker image tag "$target" "vm-local:healthy-$project"
-docker image rm "vm-local:$candidate" >/dev/null || :
+
+phase=builder-image
+if ! run dc --profile build --progress plain build --pull builder; then restore; exit 1; fi
+phase=compile
+if ! run dc --profile build run --rm -T --no-deps builder; then restore; exit 1; fi
+phase=verify
+verify_files() {
+  (cd "$slot" && sha256sum -c SHA256SUMS && [ -x victoria-metrics-prod ] && [ -x vm-healthcheck-r5 ])
+}
+if ! run verify_files; then restore; exit 1; fi
+release=$(head -n 1 "$slot/licenses/upstream.txt")
+if ! printf '%s\n' "$release" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+  echo '[ERROR] stage=verify missing release tag' | tee -a "$log"; restore; exit 1
+fi
+runtime=victoriametrics/victoria-metrics:$release
+phase=runtime-pull
+if ! run docker pull "$runtime"; then restore; exit 1; fi
+phase=runtime-check
+# No production storage, ports or monitoring endpoint are attached here.
+validate() {
+  path="$PWD/$slot"
+  cid=$(docker run -d --network none --user 0:0 --pull never \
+    --mount "type=bind,src=$path/victoria-metrics-prod,dst=/victoria-metrics-prod,readonly" \
+    --mount "type=bind,src=$path/vm-healthcheck-r5,dst=/vm-healthcheck-r5,readonly" \
+    --mount "type=bind,src=$PWD/config,dst=/config,readonly" \
+    --entrypoint /victoria-metrics-prod "$runtime" \
+    -storageDataPath=/tmp/vm-check -httpListenAddr=127.0.0.1:8428 \
+    -local.downsamplingConfig=/config/downsampling.yml -local.visibilityInterval=500ms \
+    -retentionPeriod=5y -memory.allowedBytes=128MB) || return 1
+  trap 'docker rm -f "$cid" >/dev/null 2>&1 || :' EXIT
+  i=0
+  until docker exec "$cid" /vm-healthcheck-r5; do
+    i=$((i+1))
+    if [ "$i" -ge 30 ] || [ "$(docker inspect -f '{{.State.Running}}' "$cid")" != true ]; then
+      docker logs --tail 40 "$cid" >&2
+      echo '[ERROR] stage=runtime-check check the policy and executable mount permissions' >&2
+      return 1
+    fi
+    sleep 1
+  done
+  docker rm -f "$cid" >/dev/null || return 1
+  trap - EXIT
+}
+if ! run validate; then restore; exit 1; fi
+# On the first transition from the self-contained AdminStalk container, keep
+# copies of its executables before Compose removes that container.
+if [ -n "$id" ] && [ -z "$previous" ]; then
+  phase=preserve
+  legacy=$(mktemp -d bin/legacy-XXXXXXXX)
+  if ! run docker cp "$id:/victoria-metrics" "$legacy/victoria-metrics-prod" ||
+     ! run docker cp "$id:/vm-healthcheck-r5" "$legacy/vm-healthcheck-r5"; then
+    restore; exit 1
+  fi
+  previous=${legacy#bin/}
+  run docker image tag "$backup" "$healthy"
+  link_slot "$previous" current
+fi
+phase=activate
+if ! run activate "$runtime" "$VM_CANDIDATE"; then restore; exit 1; fi
+phase=record
+if [ -n "$previous" ]; then link_slot "$previous" previous; fi
+link_slot "$VM_CANDIDATE" current
+run docker image tag "$runtime" "$healthy"
 phase=complete
 status=success
