@@ -29,4 +29,4 @@ Raw samples can be visible in memory before durable storage. Query-time aggregat
 - [Build and patching](build.md)
 - [Configuration ownership](configuration.md)
 - [Maintenance scheduling](maintenance.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)

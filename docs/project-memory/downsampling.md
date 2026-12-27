@@ -29,4 +29,4 @@ Existing parts carrying earlier aggregation markers keep their timestamps at the
 - [Configuration ownership](configuration.md)
 - [Retention and avoiding unnecessary writes](retention.md)
 - [Release validation](validation.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)

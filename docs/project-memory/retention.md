@@ -30,4 +30,4 @@ This optimization covers retention-only checks. Ingestion, ordinary merges, phys
 - [Monitoring API and rule precedence](monitoring.md)
 - [Maintenance scheduling](maintenance.md)
 - [Diagnostics and resource use](diagnostics.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)

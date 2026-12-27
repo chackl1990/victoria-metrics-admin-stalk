@@ -1,5 +1,6 @@
 ---
 aliases:
+- Victoria Metrics AdminStalk project memory
 - AdminStalk project memory
 - Projektgedächtnis
 tags:
@@ -8,7 +9,7 @@ project: VictoriaMetrics AdminStalk
 type: index
 ---
 
-# AdminStalk project memory
+# Victoria Metrics AdminStalk project memory
 
 Start here when changing VictoriaMetrics AdminStalk. These notes describe the public R7.1 code at [ab00ee8](https://github.com/chackl1990/victoria-metrics-admin-stalk/commit/ab00ee85fc17219f951bc2dbd963568edb97826d). The [operator guide](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/README.md) covers installation and daily use.
 

@@ -105,4 +105,4 @@ A skipped job counts as completed. After restart the counters start at zero and 
 
 - [Monitoring API and rule precedence](project-memory/monitoring.md)
 - [Diagnostics and resource use](project-memory/diagnostics.md)
-- [AdminStalk project memory](README.md)
+- [Victoria Metrics AdminStalk project memory](README.md)

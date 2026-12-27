@@ -31,4 +31,4 @@ Treat the rules endpoint as privileged. It can change retention. Restrict networ
 - [AdminStalk monitoring API contract](../monitoring-api.md)
 - [Configuration ownership](configuration.md)
 - [Retention and avoiding unnecessary writes](retention.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)

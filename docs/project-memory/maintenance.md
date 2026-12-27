@@ -35,4 +35,4 @@ For troubleshooting, inspect [queue and I/O counters](diagnostics.md) together. 
 - [Retention and avoiding unnecessary writes](retention.md)
 - [Monitoring API and rule precedence](monitoring.md)
 - [Diagnostics and resource use](diagnostics.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)

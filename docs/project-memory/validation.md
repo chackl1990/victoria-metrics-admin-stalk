@@ -32,4 +32,4 @@ Use an isolated temporary database. Keep private policies and test output outsid
 - [Build and patching](build.md)
 - [Deployment and rollback](deployment.md)
 - [Transactional range deletion](deletion.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)

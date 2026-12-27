@@ -30,4 +30,4 @@ The public deployment uses a periodic health check. If a local deployment disabl
 - [Build and patching](build.md)
 - [Configuration ownership](configuration.md)
 - [Diagnostics and resource use](diagnostics.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)

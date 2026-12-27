@@ -29,4 +29,4 @@ Builds run on demand through the host wrapper and a disposable Compose builder. 
 - [Architecture](architecture.md)
 - [Deployment and rollback](deployment.md)
 - [Release validation](validation.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)

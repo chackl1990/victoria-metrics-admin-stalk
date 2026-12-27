@@ -33,4 +33,4 @@ Compare changes over the same interval. [cpu.sh](https://github.com/chackl1990/v
 - [Maintenance scheduling](maintenance.md)
 - [AdminStalk monitoring API contract](../monitoring-api.md)
 - [Deployment and rollback](deployment.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)

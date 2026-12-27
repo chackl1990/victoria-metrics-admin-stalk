@@ -34,4 +34,4 @@ Before durable commit the original manifests remain authoritative. After commit 
 - [Retention and avoiding unnecessary writes](retention.md)
 - [Deployment and rollback](deployment.md)
 - [Release validation](validation.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)

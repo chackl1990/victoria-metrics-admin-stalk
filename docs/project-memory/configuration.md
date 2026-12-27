@@ -31,4 +31,4 @@ type: decision-note
 - [Monitoring API and rule precedence](monitoring.md)
 - [Deployment and rollback](deployment.md)
 - [Downsampling and query semantics](downsampling.md)
-- [AdminStalk project memory](../README.md)
+- [Victoria Metrics AdminStalk project memory](../README.md)
