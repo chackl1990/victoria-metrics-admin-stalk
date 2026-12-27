@@ -1,3 +1,13 @@
+---
+aliases:
+- Downsampling and query semantics
+- Verdichtung und Mittelwerte
+tags:
+- adminstalk/storage
+project: VictoriaMetrics AdminStalk
+type: decision-note
+---
+
 # Downsampling and query semantics
 
 The default policy keeps 30 days of raw data, then one-minute values until day 400, then five-minute values. Global retention applies separately. Only complete windows that have aged past the threshold qualify. A disk group containing multiple methods waits for both window types to finish.
@@ -10,8 +20,13 @@ The default policy keeps 30 days of raw data, then one-minute values until day 4
 
 ## Month boundaries and existing data
 
-[admin_policy.go](../../extensions/lib/storage/admin_policy.go) expands historical reads to include neighboring samples and clips the merged result to the requested range. [admin_worker.go](../../extensions/lib/storage/admin_worker.go) retains inputs around month boundaries in their own parts. Normal merged queries combine both halves. Physical block exports can therefore differ from a merged query.
+[admin_policy.go](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/extensions/lib/storage/admin_policy.go) expands historical reads to include neighboring samples and clips the merged result to the requested range. [admin_worker.go](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/extensions/lib/storage/admin_worker.go) retains inputs around month boundaries in their own parts. Normal merged queries combine both halves. Physical block exports can therefore differ from a merged query.
 
 Existing parts carrying earlier aggregation markers keep their timestamps at the same tier. No historical conversion is scheduled. A later tier can only use the retained values. If an ordinary merge lost the older markers, the earlier alignment cannot reliably be reconstructed.
 
-[Project memory](../README.md)
+## Related notes
+
+- [Configuration ownership](configuration.md)
+- [Retention and avoiding unnecessary writes](retention.md)
+- [Release validation](validation.md)
+- [AdminStalk project memory](../README.md)

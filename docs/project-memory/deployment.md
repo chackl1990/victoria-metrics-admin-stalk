@@ -1,6 +1,16 @@
+---
+aliases:
+- Deployment and rollback
+- Bereitstellung und Rollback
+tags:
+- adminstalk/release
+project: VictoriaMetrics AdminStalk
+type: decision-note
+---
+
 # Deployment and rollback
 
-The public [Compose file](../../compose.yaml) runs the official image with the locally built server and probe mounted read-only. The [wrapper](../../update.sh) selects the runtime tag from the compiled release. The image tag alone cannot identify the executable running inside it.
+The public [Compose file](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/compose.yaml) runs the official image with the locally built server and probe mounted read-only. The [wrapper](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/update.sh) selects the runtime tag from the compiled release. The image tag alone cannot identify the executable running inside it.
 
 ## Update sequence
 
@@ -15,4 +25,9 @@ Inspect `.vm-update/status.json` and the referenced log for the failed phase and
 
 The public deployment uses a periodic health check. If a local deployment disables it, verify HTTP readiness explicitly before recording success. Keep local Compose and wrapper changes together. A binary rollback cannot restore removed samples. Complete [transaction recovery](deletion.md) before switching builds after a crash.
 
-[Project memory](../README.md)
+## Related notes
+
+- [Build and patching](build.md)
+- [Configuration ownership](configuration.md)
+- [Diagnostics and resource use](diagnostics.md)
+- [AdminStalk project memory](../README.md)

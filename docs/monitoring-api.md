@@ -1,10 +1,20 @@
+---
+aliases:
+- AdminStalk monitoring API contract
+- API-Vertrag
+tags:
+- adminstalk/rules
+project: VictoriaMetrics AdminStalk
+type: reference
+---
+
 # AdminStalk monitoring API contract
 
 Implement one read-only route on the monitoring server. VictoriaMetrics calls it on startup and every 15 minutes by default. This is a pull interface. The monitoring service does not need write access to VictoriaMetrics, its data directory or the Docker socket.
 
 ## Response
 
-Accept an unauthenticated HTTP GET on a stable internal URL, for example `/api/v1/downsampling`. Return HTTP 200, Content-Type application/json, and a complete UTF-8 JSON document like [rules.example.json](rules.example.json). Preserve array order. The endpoint must be reachable from the VM container. Inside that container, localhost refers to VictoriaMetrics itself.
+Accept an unauthenticated HTTP GET on a stable internal URL, for example `/api/v1/downsampling`. Return HTTP 200, Content-Type application/json, and a complete UTF-8 JSON document like [rules.example.json](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/docs/rules.example.json). Preserve array order. The endpoint must be reachable from the VM container. Inside that container, localhost refers to VictoriaMetrics itself.
 
 ```json
 {
@@ -90,3 +100,9 @@ Stage 0 reserves one immutable disk part and checks its compressed block index a
 The fingerprint includes selectors and retention durations up to the final retention rule, in API-first order. Earlier selectors can prevent a later expiry rule from matching. Changing only aggregation methods does not invalidate the check. Existing R7 metadata also remains valid when its original rule fingerprint matches.
 
 A skipped job counts as completed. After restart the counters start at zero and the worker uses the persisted results. To observe avoided rewrites, compare changes in `vm_local_maintenance_skipped_jobs_total`, `vm_local_maintenance_deleted_rows_total` and `vm_local_maintenance_output_bytes_total`. Metadata persistence, normal VictoriaMetrics merges, ingestion and stages 1 and 2 can still write to disk. Stage 1 and stage 2 perform downsampling independently of expiry.
+
+## Related notes
+
+- [Monitoring API and rule precedence](project-memory/monitoring.md)
+- [Diagnostics and resource use](project-memory/diagnostics.md)
+- [AdminStalk project memory](README.md)

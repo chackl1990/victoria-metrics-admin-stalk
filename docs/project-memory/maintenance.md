@@ -1,6 +1,16 @@
+---
+aliases:
+- Maintenance scheduling
+- Wartungsjobs
+tags:
+- adminstalk/operations
+project: VictoriaMetrics AdminStalk
+type: decision-note
+---
+
 # Maintenance scheduling
 
-[admin_worker.go](../../extensions/lib/storage/admin_worker.go) runs one cooperative worker. The goal is to preserve query and ingestion capacity while clearing a historical backlog in small steps.
+[admin_worker.go](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/extensions/lib/storage/admin_worker.go) runs one cooperative worker. The goal is to preserve query and ingestion capacity while clearing a historical backlog in small steps.
 
 | Stage | Work |
 | --- | --- |
@@ -20,4 +30,9 @@ The public defaults target 8 MiB/s input, 2 MiB/s output and 15 percent active e
 
 For troubleshooting, inspect [queue and I/O counters](diagnostics.md) together. The scan interval governs idle maintenance only. It does not control API polling, explicit deletes or disk flushes.
 
-[Project memory](../README.md)
+## Related notes
+
+- [Retention and avoiding unnecessary writes](retention.md)
+- [Monitoring API and rule precedence](monitoring.md)
+- [Diagnostics and resource use](diagnostics.md)
+- [AdminStalk project memory](../README.md)

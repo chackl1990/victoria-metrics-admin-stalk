@@ -1,3 +1,13 @@
+---
+aliases:
+- Diagnostics and resource use
+- Fehlersuche und Metriken
+tags:
+- adminstalk/operations
+project: VictoriaMetrics AdminStalk
+type: decision-note
+---
+
 # Diagnostics and resource use
 
 Start with the current server's own metrics. Substitute the configured HTTP address when necessary.
@@ -16,6 +26,11 @@ curl -fsS http://127.0.0.1:8428/metrics | grep '^vm_local_'
 
 All table names use the `vm_local_` prefix. See the [complete metric reference](../monitoring-api.md). Pending jobs may include the active job until the next scan. Progress is a ratio of job counts since startup. It can decrease when work arrives and cannot predict remaining time.
 
-Compare changes over the same interval. [cpu.sh](../../cpu.sh) compares process and cgroup CPU counters on a Linux Docker host. Check the denominator when comparing a percentage of one core with the share of all cores. A recurring health probe contributes to container CPU. For disk diagnosis compare worker metrics with process and host storage counters. Logical bytes processed are different from physical device writes.
+Compare changes over the same interval. [cpu.sh](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/cpu.sh) compares process and cgroup CPU counters on a Linux Docker host. Check the denominator when comparing a percentage of one core with the share of all cores. A recurring health probe contributes to container CPU. For disk diagnosis compare worker metrics with process and host storage counters. Logical bytes processed are different from physical device writes.
 
-[Project memory](../README.md)
+## Related notes
+
+- [Maintenance scheduling](maintenance.md)
+- [AdminStalk monitoring API contract](../monitoring-api.md)
+- [Deployment and rollback](deployment.md)
+- [AdminStalk project memory](../README.md)

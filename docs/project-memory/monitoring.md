@@ -1,12 +1,22 @@
+---
+aliases:
+- Monitoring API and rule precedence
+- Regelpriorität und API-Cache
+tags:
+- adminstalk/rules
+project: VictoriaMetrics AdminStalk
+type: decision-note
+---
+
 # Monitoring API and rule precedence
 
-The [wire contract](../monitoring-api.md) and [example response](../rules.example.json) describe the complete version 1 document. [admin_remote.go](../../extensions/lib/storage/admin_remote.go) owns validation, publication, persistence and polling.
+The [wire contract](../monitoring-api.md) and [example response](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/docs/rules.example.json) describe the complete version 1 document. [admin_remote.go](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/extensions/lib/storage/admin_remote.go) owns validation, publication, persistence and polling.
 
 ## Rule selection
 
 The first matching API rule owns the entire decision, including retention. Otherwise the first matching local rule wins. A broad API selector can override a narrow local expiry. Put raw seven-day exceptions for conntrack and Ruby GC before broad matches in the authoritative source when required. An unmatched series uses `last` only if a rule set is active.
 
-The bounded [selector index](../../extensions/lib/storage/admin_selectors.go) narrows candidates by metric name. It must still check labels and original ordering. Never cache a final decision solely by metric name.
+The bounded [selector index](https://github.com/chackl1990/victoria-metrics-admin-stalk/blob/main/extensions/lib/storage/admin_selectors.go) narrows candidates by metric name. It must still check labels and original ordering. Never cache a final decision solely by metric name.
 
 ## Freshness and failure
 
@@ -16,4 +26,9 @@ An empty valid API array clears prior API rules. A failed request or invalid res
 
 Treat the rules endpoint as privileged. It can change retention. Restrict network access and keep the live URL outside Git.
 
-[Project memory](../README.md)
+## Related notes
+
+- [AdminStalk monitoring API contract](../monitoring-api.md)
+- [Configuration ownership](configuration.md)
+- [Retention and avoiding unnecessary writes](retention.md)
+- [AdminStalk project memory](../README.md)

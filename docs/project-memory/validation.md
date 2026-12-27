@@ -1,3 +1,13 @@
+---
+aliases:
+- Release validation
+- Release-Prüfung
+tags:
+- adminstalk/release
+project: VictoriaMetrics AdminStalk
+type: decision-note
+---
+
 # Release validation
 
 ## Recorded baseline
@@ -17,4 +27,9 @@ Use an isolated temporary database. Keep private policies and test output outsid
 5. Exercise concurrent ingestion and bounded deletion across two months. Check adjacent milliseconds, crash recovery and a later backfill.
 6. On a disposable Docker host, exercise a failed build and a failed activation. Confirm which image, executable, policy and volume are active after recovery.
 
-[Project memory](../README.md)
+## Related notes
+
+- [Build and patching](build.md)
+- [Deployment and rollback](deployment.md)
+- [Transactional range deletion](deletion.md)
+- [AdminStalk project memory](../README.md)
